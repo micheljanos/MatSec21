@@ -1,1639 +1,999 @@
-{
-  "nbformat": 4,
-  "nbformat_minor": 0,
-  "metadata": {
-    "colab": {
-      "provenance": [],
-      "authorship_tag": "ABX9TyPZ/NDxUpBfLV+Tp5q1cBKH",
-      "include_colab_link": true
-    },
-    "kernelspec": {
-      "name": "python3",
-      "display_name": "Python 3"
-    },
-    "language_info": {
-      "name": "python"
+# -*- coding: utf-8 -*-
+"""
+=============================================================================
+ CINCO ALGORITMOS, UMA PERGUNTA
+ Por Que os Modelos de Regressão Discordam
+ Matemática para o Século XXI, Volume Especial - Michel Janos
+
+ Código completo, comentado, capítulo por capítulo. Versão 2.
+ Dataset: Ames Housing (AmesHousing.csv)
+
+ Requisitos:
+   pip install pandas numpy scikit-learn statsmodels scipy xgboost --break-system-packages
+=============================================================================
+"""
+
+import pandas as pd
+import numpy as np
+import statsmodels.api as sm
+from statsmodels.stats.diagnostic import het_breuschpagan
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+from scipy.stats import spearmanr
+
+from sklearn.model_selection import train_test_split
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.linear_model import LinearRegression, RidgeCV, ElasticNetCV
+from sklearn.tree import DecisionTreeRegressor
+from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import mean_squared_error
+
+import xgboost as xgb
+
+RANDOM_STATE = 42
+CAMINHO_CSV = "AmesHousing.csv"  # ajuste o caminho conforme necessário
+
+
+# =============================================================================
+# CAPÍTULO 2 — VALORES AUSENTES, E A REDUÇÃO PARA QUINZE VARIÁVEIS
+# =============================================================================
+
+class ImputadorPorGrupo(BaseEstimator, TransformerMixin):
+    """
+    Transformador customizado (BaseEstimator + TransformerMixin) para
+    imputação por grupo. O scikit-learn não tem, nativamente, uma classe
+    pronta para isso.
+
+    Usado para 'Lot Frontage' (Testada do lote), diagnosticada como MAR:
+    a ausência depende de 'Neighborhood' (Bairro) e 'Lot Config'
+    (Configuração de lote), variáveis já observadas, não do próprio
+    valor da testada.
+
+    O fit() é chamado SÓ sobre o treino; as medianas calculadas ali são
+    aplicadas também ao teste, evitando vazamento de dado.
+    """
+    def __init__(self, coluna_alvo, colunas_grupo):
+        self.coluna_alvo = coluna_alvo
+        self.colunas_grupo = colunas_grupo
+
+    def fit(self, X, y=None):
+        df = X.copy()
+        self.mediana_geral_ = df[self.coluna_alvo].median()
+        self.medianas_grupo_ = df.groupby(self.colunas_grupo)[self.coluna_alvo].median()
+        return self
+
+    def transform(self, X):
+        df = X.copy()
+        mask = df[self.coluna_alvo].isna()
+        if mask.any():
+            chaves = df.loc[mask, self.colunas_grupo].apply(tuple, axis=1)
+            valores = chaves.map(self.medianas_grupo_).fillna(self.mediana_geral_)
+            df.loc[mask, self.coluna_alvo] = valores.values
+        return df
+
+
+def carregar_e_preparar_dados(caminho_csv=CAMINHO_CSV):
+    """
+    Carrega o Ames Housing e aplica as decisões do Capítulo 2:
+      - 'House Age' (Idade do imóvel na venda): Yr Sold - Year Built,
+        combinação LINEAR (ver Capítulo 15: por isso não ajuda OLS).
+      - Linha isolada com 'Garage Cars'/'Garage Area' ausentes (não
+        estrutural) é descartada (0,03% do dataset).
+      - 'Bsmt Qual': ausência ESTRUTURAL, recodificada como "SemPorao".
+      - 'Total Bsmt SF': 1 valor ausente, estrutural, preenchido com 0.
+    """
+    df = pd.read_csv(caminho_csv)
+    df["House Age"] = df["Yr Sold"] - df["Year Built"]
+    df = df.drop(index=df[df["Garage Cars"].isna()].index).reset_index(drop=True)
+    df["Bsmt Qual"] = df["Bsmt Qual"].fillna("SemPorao")
+    df["Total Bsmt SF"] = df["Total Bsmt SF"].fillna(0)
+    return df
+
+
+NUM_COLS = [
+    "Overall Qual", "Gr Liv Area", "Garage Cars", "Garage Area",
+    "Total Bsmt SF", "Year Built", "Full Bath", "Lot Frontage",
+    "Yr Sold", "Misc Val", "House Age",
+]
+CAT_COLS = ["Neighborhood", "Bsmt Qual", "Central Air", "Sale Condition"]
+
+
+def construir_preprocessador(drop_first=False, num_cols=None, cat_cols=None):
+    """
+    Pipeline de pré-processamento comum a todos os capítulos.
+    drop_first=True é usado para statsmodels (Capítulos 5 e 17).
+    """
+    num_cols = num_cols if num_cols is not None else NUM_COLS
+    cat_cols = cat_cols if cat_cols is not None else CAT_COLS
+    return ColumnTransformer([
+        ("num", Pipeline([
+            ("impute", SimpleImputer(strategy="median")),
+            ("scale", StandardScaler()),
+        ]), num_cols),
+        ("cat", Pipeline([
+            ("impute", SimpleImputer(strategy="most_frequent")),
+            ("onehot", OneHotEncoder(handle_unknown="ignore",
+                                       drop="first" if drop_first else None)),
+        ]), cat_cols),
+    ])
+
+
+def preparar_treino_teste(df, test_size=0.2, random_state=RANDOM_STATE):
+    """Separação treino/teste (Capítulo 3), com imputação por grupo sem vazamento."""
+    X = df[NUM_COLS + CAT_COLS + ["Lot Config"]].copy()
+    y = df["SalePrice"].copy()
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=test_size, random_state=random_state)
+
+    imputador = ImputadorPorGrupo("Lot Frontage", ["Neighborhood", "Lot Config"])
+    X_train = imputador.fit_transform(X_train)
+    X_test = imputador.transform(X_test)
+
+    return X_train[NUM_COLS + CAT_COLS], X_test[NUM_COLS + CAT_COLS], y_train, y_test
+
+
+def modelos_base():
+    """Os cinco algoritmos do livro, com a configuração final de cada um."""
+    return {
+        "Regressao Linear": LinearRegression(),
+        "Arvore de Decisao": DecisionTreeRegressor(random_state=RANDOM_STATE),
+        "Random Forest": RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200),
+        "Gradient Boosting": GradientBoostingRegressor(
+            random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300, max_depth=3),
+        "XGBoost": xgb.XGBRegressor(
+            random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300, max_depth=3,
+            objective="reg:squarederror", verbosity=0),
     }
-  },
-  "cells": [
-    {
-      "cell_type": "markdown",
-      "metadata": {
-        "id": "view-in-github",
-        "colab_type": "text"
-      },
-      "source": [
-        "<a href=\"https://colab.research.google.com/github/micheljanos/Math-Sec-XXI/blob/main/Ebook%205%20algoritmos%20AMES\" target=\"_parent\"><img src=\"https://colab.research.google.com/assets/colab-badge.svg\" alt=\"Open In Colab\"/></a>"
-      ]
-    },
-    {
-      "cell_type": "code",
-      "execution_count": 2,
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/",
-          "height": 373
-        },
-        "id": "fYgZhxFICzRY",
-        "outputId": "1e3a8b96-c925-4c6b-b982-83d3e2a19156"
-      },
-      "outputs": [
-        {
-          "output_type": "error",
-          "ename": "FileNotFoundError",
-          "evalue": "[Errno 2] No such file or directory: 'AmesHousing.csv'",
-          "traceback": [
-            "\u001b[0;31m---------------------------------------------------------------------------\u001b[0m",
-            "\u001b[0;31mFileNotFoundError\u001b[0m                         Traceback (most recent call last)",
-            "\u001b[0;32m/tmp/ipykernel_791/493061976.py\u001b[0m in \u001b[0;36m<cell line: 0>\u001b[0;34m()\u001b[0m\n\u001b[1;32m    698\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    699\u001b[0m \u001b[0;32mif\u001b[0m \u001b[0m__name__\u001b[0m \u001b[0;34m==\u001b[0m \u001b[0;34m\"__main__\"\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m--> 700\u001b[0;31m     \u001b[0mdf\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mcarregar_e_preparar_dados\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m    701\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    702\u001b[0m     \u001b[0mprint\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0;34m\"\\n\"\u001b[0m \u001b[0;34m+\u001b[0m \u001b[0;34m\"=\"\u001b[0m \u001b[0;34m*\u001b[0m \u001b[0;36m70\u001b[0m \u001b[0;34m+\u001b[0m \u001b[0;34m\"\\nCAPÍTULO 3 — Treino/teste, quatro algoritmos\\n\"\u001b[0m \u001b[0;34m+\u001b[0m \u001b[0;34m\"=\"\u001b[0m \u001b[0;34m*\u001b[0m \u001b[0;36m70\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
-            "\u001b[0;32m/tmp/ipykernel_791/493061976.py\u001b[0m in \u001b[0;36mcarregar_e_preparar_dados\u001b[0;34m(caminho_csv)\u001b[0m\n\u001b[1;32m     94\u001b[0m       \u001b[0;34m-\u001b[0m \u001b[0;34m'Total Bsmt SF'\u001b[0m\u001b[0;34m:\u001b[0m \u001b[0;36m1\u001b[0m \u001b[0mvalor\u001b[0m \u001b[0mausente\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mestrutural\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mpreenchido\u001b[0m \u001b[0mcom\u001b[0m \u001b[0;36m0.\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m     95\u001b[0m     \"\"\"\n\u001b[0;32m---> 96\u001b[0;31m     \u001b[0mdf\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mpd\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mread_csv\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mcaminho_csv\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m     97\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m     98\u001b[0m     \u001b[0mdf\u001b[0m\u001b[0;34m[\u001b[0m\u001b[0;34m\"House Age\"\u001b[0m\u001b[0;34m]\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mdf\u001b[0m\u001b[0;34m[\u001b[0m\u001b[0;34m\"Yr Sold\"\u001b[0m\u001b[0;34m]\u001b[0m \u001b[0;34m-\u001b[0m \u001b[0mdf\u001b[0m\u001b[0;34m[\u001b[0m\u001b[0;34m\"Year Built\"\u001b[0m\u001b[0;34m]\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
-            "\u001b[0;32m/usr/local/lib/python3.12/dist-packages/pandas/io/parsers/readers.py\u001b[0m in \u001b[0;36mread_csv\u001b[0;34m(filepath_or_buffer, sep, delimiter, header, names, index_col, usecols, dtype, engine, converters, true_values, false_values, skipinitialspace, skiprows, skipfooter, nrows, na_values, keep_default_na, na_filter, verbose, skip_blank_lines, parse_dates, infer_datetime_format, keep_date_col, date_parser, date_format, dayfirst, cache_dates, iterator, chunksize, compression, thousands, decimal, lineterminator, quotechar, quoting, doublequote, escapechar, comment, encoding, encoding_errors, dialect, on_bad_lines, delim_whitespace, low_memory, memory_map, float_precision, storage_options, dtype_backend)\u001b[0m\n\u001b[1;32m   1024\u001b[0m     \u001b[0mkwds\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mupdate\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mkwds_defaults\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   1025\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m-> 1026\u001b[0;31m     \u001b[0;32mreturn\u001b[0m \u001b[0m_read\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mfilepath_or_buffer\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mkwds\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m   1027\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   1028\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n",
-            "\u001b[0;32m/usr/local/lib/python3.12/dist-packages/pandas/io/parsers/readers.py\u001b[0m in \u001b[0;36m_read\u001b[0;34m(filepath_or_buffer, kwds)\u001b[0m\n\u001b[1;32m    618\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    619\u001b[0m     \u001b[0;31m# Create the parser.\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m--> 620\u001b[0;31m     \u001b[0mparser\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mTextFileReader\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mfilepath_or_buffer\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0;34m**\u001b[0m\u001b[0mkwds\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m    621\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    622\u001b[0m     \u001b[0;32mif\u001b[0m \u001b[0mchunksize\u001b[0m \u001b[0;32mor\u001b[0m \u001b[0miterator\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
-            "\u001b[0;32m/usr/local/lib/python3.12/dist-packages/pandas/io/parsers/readers.py\u001b[0m in \u001b[0;36m__init__\u001b[0;34m(self, f, engine, **kwds)\u001b[0m\n\u001b[1;32m   1618\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   1619\u001b[0m         \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mhandles\u001b[0m\u001b[0;34m:\u001b[0m \u001b[0mIOHandles\u001b[0m \u001b[0;34m|\u001b[0m \u001b[0;32mNone\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0;32mNone\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m-> 1620\u001b[0;31m         \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0m_engine\u001b[0m \u001b[0;34m=\u001b[0m \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0m_make_engine\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mf\u001b[0m\u001b[0;34m,\u001b[0m \u001b[0mself\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mengine\u001b[0m\u001b[0;34m)\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0m\u001b[1;32m   1621\u001b[0m \u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   1622\u001b[0m     \u001b[0;32mdef\u001b[0m \u001b[0mclose\u001b[0m\u001b[0;34m(\u001b[0m\u001b[0mself\u001b[0m\u001b[0;34m)\u001b[0m \u001b[0;34m->\u001b[0m \u001b[0;32mNone\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
-            "\u001b[0;32m/usr/local/lib/python3.12/dist-packages/pandas/io/parsers/readers.py\u001b[0m in \u001b[0;36m_make_engine\u001b[0;34m(self, f, engine)\u001b[0m\n\u001b[1;32m   1878\u001b[0m                 \u001b[0;32mif\u001b[0m \u001b[0;34m\"b\"\u001b[0m \u001b[0;32mnot\u001b[0m \u001b[0;32min\u001b[0m \u001b[0mmode\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   1879\u001b[0m                     \u001b[0mmode\u001b[0m \u001b[0;34m+=\u001b[0m \u001b[0;34m\"b\"\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m-> 1880\u001b[0;31m             self.handles = get_handle(\n\u001b[0m\u001b[1;32m   1881\u001b[0m                 \u001b[0mf\u001b[0m\u001b[0;34m,\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m   1882\u001b[0m                 \u001b[0mmode\u001b[0m\u001b[0;34m,\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
-            "\u001b[0;32m/usr/local/lib/python3.12/dist-packages/pandas/io/common.py\u001b[0m in \u001b[0;36mget_handle\u001b[0;34m(path_or_buf, mode, encoding, compression, memory_map, is_text, errors, storage_options)\u001b[0m\n\u001b[1;32m    871\u001b[0m         \u001b[0;32mif\u001b[0m \u001b[0mioargs\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mencoding\u001b[0m \u001b[0;32mand\u001b[0m \u001b[0;34m\"b\"\u001b[0m \u001b[0;32mnot\u001b[0m \u001b[0;32min\u001b[0m \u001b[0mioargs\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mmode\u001b[0m\u001b[0;34m:\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    872\u001b[0m             \u001b[0;31m# Encoding\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[0;32m--> 873\u001b[0;31m             handle = open(\n\u001b[0m\u001b[1;32m    874\u001b[0m                 \u001b[0mhandle\u001b[0m\u001b[0;34m,\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n\u001b[1;32m    875\u001b[0m                 \u001b[0mioargs\u001b[0m\u001b[0;34m.\u001b[0m\u001b[0mmode\u001b[0m\u001b[0;34m,\u001b[0m\u001b[0;34m\u001b[0m\u001b[0;34m\u001b[0m\u001b[0m\n",
-            "\u001b[0;31mFileNotFoundError\u001b[0m: [Errno 2] No such file or directory: 'AmesHousing.csv'"
-          ]
-        }
-      ],
-      "source": [
-        "# -*- coding: utf-8 -*-\n",
-        "\"\"\"\n",
-        "=============================================================================\n",
-        " CINCO ALGORITMOS, UMA PERGUNTA\n",
-        " Por Que os Modelos de Regressão Discordam\n",
-        " Matemática para o Século XXI, Volume Especial - Michel Janos\n",
-        "\n",
-        " Código completo, comentado, capítulo por capítulo.\n",
-        " Dataset: Ames Housing (AmesHousing.csv)\n",
-        "\n",
-        " Requisitos:\n",
-        "   pip install pandas numpy scikit-learn statsmodels scipy xgboost --break-system-packages\n",
-        "=============================================================================\n",
-        "\"\"\"\n",
-        "\n",
-        "import pandas as pd\n",
-        "import numpy as np\n",
-        "import statsmodels.api as sm\n",
-        "from statsmodels.stats.diagnostic import het_breuschpagan\n",
-        "from statsmodels.stats.outliers_influence import variance_inflation_factor\n",
-        "from scipy.stats import spearmanr\n",
-        "\n",
-        "from sklearn.model_selection import train_test_split\n",
-        "from sklearn.base import BaseEstimator, TransformerMixin\n",
-        "from sklearn.linear_model import LinearRegression, RidgeCV, ElasticNetCV\n",
-        "from sklearn.tree import DecisionTreeRegressor\n",
-        "from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor\n",
-        "from sklearn.preprocessing import OneHotEncoder, StandardScaler\n",
-        "from sklearn.compose import ColumnTransformer\n",
-        "from sklearn.pipeline import Pipeline\n",
-        "from sklearn.impute import SimpleImputer\n",
-        "from sklearn.metrics import mean_squared_error\n",
-        "from sklearn.inspection import permutation_importance\n",
-        "\n",
-        "import xgboost as xgb\n",
-        "\n",
-        "RANDOM_STATE = 42\n",
-        "CAMINHO_CSV = \"AmesHousing.csv\"  # ajuste o caminho conforme necessário\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULO 2 — VALORES AUSENTES, E A REDUÇÃO PARA QUINZE VARIÁVEIS\n",
-        "# =============================================================================\n",
-        "\n",
-        "class ImputadorPorGrupo(BaseEstimator, TransformerMixin):\n",
-        "    \"\"\"\n",
-        "    Transformador customizado do scikit-learn (BaseEstimator + TransformerMixin)\n",
-        "    para imputação por grupo. O scikit-learn não tem, nativamente, uma classe\n",
-        "    pronta para isso.\n",
-        "\n",
-        "    Usado para 'Lot Frontage' (Testada do lote), diagnosticada como MAR\n",
-        "    (Missing At Random): a ausência depende de 'Neighborhood' (Bairro) e\n",
-        "    'Lot Config' (Configuração de lote), variáveis já observadas, não do\n",
-        "    próprio valor da testada.\n",
-        "\n",
-        "    IMPORTANTE: o fit() é chamado SÓ sobre o treino, e as medianas calculadas\n",
-        "    ali são aplicadas também ao teste, evitando vazamento de dado entre os\n",
-        "    dois conjuntos.\n",
-        "    \"\"\"\n",
-        "    def __init__(self, coluna_alvo, colunas_grupo):\n",
-        "        self.coluna_alvo = coluna_alvo\n",
-        "        self.colunas_grupo = colunas_grupo\n",
-        "\n",
-        "    def fit(self, X, y=None):\n",
-        "        df = X.copy()\n",
-        "        self.mediana_geral_ = df[self.coluna_alvo].median()\n",
-        "        self.medianas_grupo_ = df.groupby(self.colunas_grupo)[self.coluna_alvo].median()\n",
-        "        return self\n",
-        "\n",
-        "    def transform(self, X):\n",
-        "        df = X.copy()\n",
-        "        mask = df[self.coluna_alvo].isna()\n",
-        "        if mask.any():\n",
-        "            chaves = df.loc[mask, self.colunas_grupo].apply(tuple, axis=1)\n",
-        "            valores = chaves.map(self.medianas_grupo_).fillna(self.mediana_geral_)\n",
-        "            df.loc[mask, self.coluna_alvo] = valores.values\n",
-        "        return df\n",
-        "\n",
-        "\n",
-        "def carregar_e_preparar_dados(caminho_csv=CAMINHO_CSV):\n",
-        "    \"\"\"\n",
-        "    Carrega o Ames Housing e aplica as decisões de tratamento definidas\n",
-        "    no Capítulo 2:\n",
-        "      - 'House Age' (Idade do imóvel na venda), Feature Engineering:\n",
-        "        Yr Sold - Year Built, uma combinação LINEAR de duas colunas já\n",
-        "        existentes (ver Capítulo 15: por isso não ajuda OLS, só ajuda\n",
-        "        levemente os algoritmos de árvore).\n",
-        "      - Linha isolada com 'Garage Cars'/'Garage Area' ausentes (não\n",
-        "        estrutural, imóvel com garagem real, só o dado numérico faltando)\n",
-        "        é descartada, por representar 0,03% do dataset (Capítulo 2).\n",
-        "      - 'Bsmt Qual' (Qualidade do porão): ausência ESTRUTURAL (casa sem\n",
-        "        porão), recodificada como categoria própria \"SemPorao\", não\n",
-        "        imputada estatisticamente.\n",
-        "      - 'Total Bsmt SF': 1 valor ausente, estrutural, preenchido com 0.\n",
-        "    \"\"\"\n",
-        "    df = pd.read_csv(caminho_csv)\n",
-        "\n",
-        "    df[\"House Age\"] = df[\"Yr Sold\"] - df[\"Year Built\"]\n",
-        "    df = df.drop(index=df[df[\"Garage Cars\"].isna()].index).reset_index(drop=True)\n",
-        "    df[\"Bsmt Qual\"] = df[\"Bsmt Qual\"].fillna(\"SemPorao\")\n",
-        "    df[\"Total Bsmt SF\"] = df[\"Total Bsmt SF\"].fillna(0)\n",
-        "\n",
-        "    return df\n",
-        "\n",
-        "\n",
-        "# As quinze variáveis do livro: onze numéricas + quatro categóricas\n",
-        "# (catorze colunas de origem + 'House Age', derivada = quinze no total)\n",
-        "NUM_COLS = [\n",
-        "    \"Overall Qual\",      # Qualidade geral\n",
-        "    \"Gr Liv Area\",       # Área útil habitável\n",
-        "    \"Garage Cars\",       # Vagas de garagem\n",
-        "    \"Garage Area\",       # Área da garagem\n",
-        "    \"Total Bsmt SF\",      # Área total do porão\n",
-        "    \"Year Built\",         # Ano de construção\n",
-        "    \"Full Bath\",           # Banheiros completos\n",
-        "    \"Lot Frontage\",        # Testada do lote\n",
-        "    \"Yr Sold\",              # Ano de venda\n",
-        "    \"Misc Val\",              # Valor de itens diversos\n",
-        "    \"House Age\",              # Idade do imóvel na venda (derivada)\n",
-        "]\n",
-        "CAT_COLS = [\n",
-        "    \"Neighborhood\",   # Bairro\n",
-        "    \"Bsmt Qual\",      # Qualidade do porão\n",
-        "    \"Central Air\",    # Ar-condicionado central\n",
-        "    \"Sale Condition\", # Condição da venda\n",
-        "]\n",
-        "\n",
-        "\n",
-        "def construir_preprocessador(drop_first=False):\n",
-        "    \"\"\"\n",
-        "    Pipeline de pré-processamento comum a todos os capítulos.\n",
-        "    Numéricas: imputação por mediana + padronização (StandardScaler).\n",
-        "    Categóricas: imputação por valor mais frequente + codificação one-hot.\n",
-        "\n",
-        "    drop_first=True é usado quando precisamos de matriz de posto completo\n",
-        "    (ex: para statsmodels OLS com constante, Capítulo 5 e 17).\n",
-        "    \"\"\"\n",
-        "    return ColumnTransformer([\n",
-        "        (\"num\", Pipeline([\n",
-        "            (\"impute\", SimpleImputer(strategy=\"median\")),\n",
-        "            (\"scale\", StandardScaler()),\n",
-        "        ]), NUM_COLS),\n",
-        "        (\"cat\", Pipeline([\n",
-        "            (\"impute\", SimpleImputer(strategy=\"most_frequent\")),\n",
-        "            (\"onehot\", OneHotEncoder(handle_unknown=\"ignore\",\n",
-        "                                       drop=\"first\" if drop_first else None)),\n",
-        "        ]), CAT_COLS),\n",
-        "    ])\n",
-        "\n",
-        "\n",
-        "def preparar_treino_teste(df, test_size=0.2, random_state=RANDOM_STATE):\n",
-        "    \"\"\"\n",
-        "    Separação treino/teste (Capítulo 3), com a imputação por grupo de\n",
-        "    'Lot Frontage' ajustada SÓ no treino, para não vazar informação do\n",
-        "    teste para dentro da imputação.\n",
-        "    \"\"\"\n",
-        "    X = df[NUM_COLS + CAT_COLS + [\"Lot Config\"]].copy()\n",
-        "    y = df[\"SalePrice\"].copy()\n",
-        "\n",
-        "    X_train, X_test, y_train, y_test = train_test_split(\n",
-        "        X, y, test_size=test_size, random_state=random_state)\n",
-        "\n",
-        "    imputador = ImputadorPorGrupo(\"Lot Frontage\", [\"Neighborhood\", \"Lot Config\"])\n",
-        "    X_train = imputador.fit_transform(X_train)\n",
-        "    X_test = imputador.transform(X_test)\n",
-        "\n",
-        "    X_train = X_train[NUM_COLS + CAT_COLS]\n",
-        "    X_test = X_test[NUM_COLS + CAT_COLS]\n",
-        "\n",
-        "    return X_train, X_test, y_train, y_test\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULO 3 — TREINO/TESTE, CROSS-VALIDATION, BAGGING E BOOSTING\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulo_3_comparacao_inicial(df):\n",
-        "    \"\"\"\n",
-        "    Compara quatro algoritmos, medindo erro de TREINO e de TESTE\n",
-        "    separadamente, para expor a inversão de ranking, quando comparamos\n",
-        "    só pelo erro de treino, \"Árvore de Decisão\" parece a melhor;\n",
-        "    pelo erro de teste, ela é a pior.\n",
-        "    \"\"\"\n",
-        "    X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "    preprocess = construir_preprocessador()\n",
-        "\n",
-        "    modelos = {\n",
-        "        \"Regressao Linear\": LinearRegression(),\n",
-        "        \"Arvore de Decisao\": DecisionTreeRegressor(random_state=RANDOM_STATE),\n",
-        "        \"Random Forest\": RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200),\n",
-        "        \"Gradient Boosting\": GradientBoostingRegressor(\n",
-        "            random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300, max_depth=3),\n",
-        "    }\n",
-        "\n",
-        "    resultados = {}\n",
-        "    for nome, modelo in modelos.items():\n",
-        "        pipe = Pipeline([(\"prep\", preprocess), (\"model\", modelo)])\n",
-        "        pipe.fit(X_train, y_train)\n",
-        "        rmse_train = np.sqrt(mean_squared_error(y_train, pipe.predict(X_train)))\n",
-        "        rmse_test = np.sqrt(mean_squared_error(y_test, pipe.predict(X_test)))\n",
-        "        gap = (rmse_test - rmse_train) / rmse_train * 100\n",
-        "        resultados[nome] = (rmse_train, rmse_test, gap)\n",
-        "        print(f\"{nome:20s} treino={rmse_train:9,.0f}  teste={rmse_test:9,.0f}  gap={gap:+7.1f}%\")\n",
-        "\n",
-        "    return resultados\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULOS 4 E 5 — OLS, RIDGE, ELASTIC NET, MULTICOLINEARIDADE\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulos_4_5_regressao_linear(df):\n",
-        "    \"\"\"\n",
-        "    OLS, Ridge (RidgeCV) e Elastic Net (ElasticNetCV), com o grau de\n",
-        "    regularização escolhido por validação cruzada (k=5, o padrão do\n",
-        "    scikit-learn quando cv=None), não arbitrado à mão.\n",
-        "\n",
-        "    Também calcula o intervalo de confiança de 95% dos coeficientes de\n",
-        "    OLS (via statsmodels), e o VIF de cada variável numérica, para\n",
-        "    diagnosticar multicolinearidade (Capítulo 5): \"Ano de construção\" e\n",
-        "    \"Idade do imóvel na venda\" têm VIF infinito entre si, pois House Age\n",
-        "    é uma combinação linear exata de Year Built e Yr Sold.\n",
-        "    \"\"\"\n",
-        "    X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "    preprocess = construir_preprocessador(drop_first=True)\n",
-        "\n",
-        "    X_train_proc = preprocess.fit_transform(X_train)\n",
-        "    X_test_proc = preprocess.transform(X_test)\n",
-        "    feature_names = preprocess.get_feature_names_out()\n",
-        "\n",
-        "    # --- OLS via statsmodels, para IC dos coeficientes ---\n",
-        "    X_train_sm = sm.add_constant(X_train_proc)\n",
-        "    ols_sm = sm.OLS(y_train.values, X_train_sm).fit()\n",
-        "\n",
-        "    idx_num = [i for i, f in enumerate(feature_names) if f.startswith(\"num__\")]\n",
-        "    nomes_num = [f.replace(\"num__\", \"\") for f in feature_names if f.startswith(\"num__\")]\n",
-        "    coefs = ols_sm.params[1:][idx_num]\n",
-        "    ci = ols_sm.conf_int()[1:][idx_num]\n",
-        "    ols_ci = pd.DataFrame({\"coef\": coefs, \"ci_low\": ci[:, 0], \"ci_high\": ci[:, 1]},\n",
-        "                            index=nomes_num)\n",
-        "    print(\"=== OLS: coeficientes e IC 95% (variáveis numéricas) ===\")\n",
-        "    print(ols_ci.round(1))\n",
-        "\n",
-        "    # --- VIF ---\n",
-        "    Xnum = X_train[NUM_COLS].copy()\n",
-        "    for c in NUM_COLS:\n",
-        "        Xnum[c] = Xnum[c].fillna(Xnum[c].median())\n",
-        "    Xnum_std = (Xnum - Xnum.mean()) / Xnum.std()\n",
-        "    Xnum_std = sm.add_constant(Xnum_std)\n",
-        "    print(\"\\n=== VIF de cada variável numérica ===\")\n",
-        "    for i, col in enumerate(Xnum_std.columns):\n",
-        "        if col == \"const\":\n",
-        "            continue\n",
-        "        vif = variance_inflation_factor(Xnum_std.values, i)\n",
-        "        print(f\"{col:22s} VIF = {vif:8.2f}\")\n",
-        "\n",
-        "    # --- OLS, Ridge, Elastic Net (scikit-learn), comparando RMSE ---\n",
-        "    modelos = {\n",
-        "        \"OLS\": LinearRegression(),\n",
-        "        \"Ridge\": RidgeCV(alphas=np.logspace(-2, 4, 50)),\n",
-        "        \"ElasticNet\": ElasticNetCV(l1_ratio=[.1, .3, .5, .7, .9, .95, .99, 1],\n",
-        "                                     alphas=np.logspace(-4, 2, 80),\n",
-        "                                     max_iter=200000, tol=1e-3, random_state=RANDOM_STATE),\n",
-        "    }\n",
-        "    print(\"\\n=== RMSE, OLS x Ridge x Elastic Net ===\")\n",
-        "    for nome, modelo in modelos.items():\n",
-        "        pipe = Pipeline([(\"prep\", preprocess), (\"model\", modelo)])\n",
-        "        pipe.fit(X_train, y_train)\n",
-        "        rmse_train = np.sqrt(mean_squared_error(y_train, pipe.predict(X_train)))\n",
-        "        rmse_test = np.sqrt(mean_squared_error(y_test, pipe.predict(X_test)))\n",
-        "        print(f\"{nome:12s} treino={rmse_train:9,.0f}  teste={rmse_test:9,.0f}\")\n",
-        "\n",
-        "    return ols_ci\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULOS 6 E 7 — ÁRVORE DE DECISÃO (REDUÇÃO DE VARIÂNCIA)\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulos_6_7_arvore_decisao(df):\n",
-        "    \"\"\"\n",
-        "    Árvore de decisão sem limite de profundidade (para expor sobreajuste,\n",
-        "    Capítulo 3/7), e verificação de como 'Bairro' se fragmenta em 28\n",
-        "    colunas one-hot, diluindo a importância da variável (Capítulo 7).\n",
-        "    \"\"\"\n",
-        "    X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "    preprocess = construir_preprocessador()\n",
-        "\n",
-        "    Xtp = preprocess.fit_transform(X_train)\n",
-        "    Xtep = preprocess.transform(X_test)\n",
-        "    fn = preprocess.get_feature_names_out()\n",
-        "\n",
-        "    arvore = DecisionTreeRegressor(random_state=RANDOM_STATE)\n",
-        "    arvore.fit(Xtp, y_train)\n",
-        "\n",
-        "    rmse_train = np.sqrt(mean_squared_error(y_train, arvore.predict(Xtp)))\n",
-        "    rmse_test = np.sqrt(mean_squared_error(y_test, arvore.predict(Xtep)))\n",
-        "    print(f\"Árvore sem limite: treino={rmse_train:,.0f}  teste={rmse_test:,.0f}\")\n",
-        "\n",
-        "    importancias = pd.Series(arvore.feature_importances_, index=fn)\n",
-        "    bairro_cols = [f for f in fn if f.startswith(\"cat__Neighborhood\")]\n",
-        "    num_feats = [f for f in fn if f.startswith(\"num__\")]\n",
-        "    print(f\"\\nImportância total, variáveis numéricas: {importancias[num_feats].sum():.4f}\")\n",
-        "    print(f\"Importância total, Bairro (28 dummies somadas): {importancias[bairro_cols].sum():.4f}\")\n",
-        "    print(f\"Colunas de Bairro usadas: {(importancias[bairro_cols] > 0).sum()} de {len(bairro_cols)}\")\n",
-        "\n",
-        "    return arvore\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULOS 8 E 9 — BAGGING VS RANDOM FOREST COMPLETO\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulos_8_9_random_forest(df):\n",
-        "    \"\"\"\n",
-        "    Testa max_features=1.0 (scikit-learn's default para regressão, na\n",
-        "    prática apenas \"Bagging\") contra max_features='sqrt' (Random Forest\n",
-        "    completo, à la Breiman) e max_features=5 (aproximando a recomendação\n",
-        "    p/3 de Breiman, com p=15 variáveis de origem).\n",
-        "\n",
-        "    Resultado central do livro: neste dataset, com sinal concentrado em\n",
-        "    poucas variáveis, RESTRINGIR max_features PIORA o resultado, o\n",
-        "    oposto do que a recomendação de livro-texto sugere.\n",
-        "    \"\"\"\n",
-        "    X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "    preprocess = construir_preprocessador()\n",
-        "    Xtp = preprocess.fit_transform(X_train)\n",
-        "    Xtep = preprocess.transform(X_test)\n",
-        "\n",
-        "    configs = [\n",
-        "        (1.0, \"Bagging puro (default do scikit-learn p/ regressão)\"),\n",
-        "        (\"sqrt\", \"Random Forest completo (Breiman, max_features='sqrt')\"),\n",
-        "        (5, \"Recomendação p/3 de Breiman (p=15 → 5)\"),\n",
-        "    ]\n",
-        "\n",
-        "    for max_feat, nome in configs:\n",
-        "        rf = RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200,\n",
-        "                                     max_features=max_feat)\n",
-        "        rf.fit(Xtp, y_train)\n",
-        "        rmse_test = np.sqrt(mean_squared_error(y_test, rf.predict(Xtep)))\n",
-        "\n",
-        "        # correlacao media entre arvores, para a formula de variancia do bagging\n",
-        "        preds_arvores = np.array([t.predict(Xtep) for t in rf.estimators_])\n",
-        "        idx_amostra = np.random.RandomState(0).choice(len(y_test), size=200, replace=False)\n",
-        "        corr = np.corrcoef(preds_arvores[:, idx_amostra])\n",
-        "        rho = (corr.sum() - len(corr)) / (len(corr) ** 2 - len(corr))\n",
-        "\n",
-        "        print(f\"{nome:55s} RMSE teste={rmse_test:9,.0f}  rho={rho:.3f}\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULOS 10 E 11 — GRADIENT BOOSTING\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulos_10_11_gradient_boosting(df):\n",
-        "    \"\"\"\n",
-        "    Testa a interação entre taxa de aprendizado (learning_rate) e número\n",
-        "    de árvores (n_estimators). A melhor combinação encontrada,\n",
-        "    lr=0.1 / n_estimators=300, venceu tanto Bagging quanto Random Forest.\n",
-        "    \"\"\"\n",
-        "    X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "    preprocess = construir_preprocessador()\n",
-        "    Xtp = preprocess.fit_transform(X_train)\n",
-        "    Xtep = preprocess.transform(X_test)\n",
-        "\n",
-        "    configs = [\n",
-        "        (0.1, 100, \"padrão do scikit-learn\"),\n",
-        "        (1.0, 100, \"sem encolhimento (nu=1)\"),\n",
-        "        (0.01, 100, \"encolhimento forte, poucas árvores\"),\n",
-        "        (0.01, 1000, \"encolhimento forte, muitas árvores\"),\n",
-        "        (0.1, 300, \"padrão, mais árvores (melhor encontrado)\"),\n",
-        "        (0.05, 300, \"encolhimento moderado, mais árvores\"),\n",
-        "    ]\n",
-        "    for lr, n_est, nome in configs:\n",
-        "        gb = GradientBoostingRegressor(random_state=RANDOM_STATE, learning_rate=lr,\n",
-        "                                         n_estimators=n_est, max_depth=3)\n",
-        "        gb.fit(Xtp, y_train)\n",
-        "        rmse_train = np.sqrt(mean_squared_error(y_train, gb.predict(Xtp)))\n",
-        "        rmse_test = np.sqrt(mean_squared_error(y_test, gb.predict(Xtep)))\n",
-        "        print(f\"lr={lr:<6} n_est={n_est:<5} ({nome:38s}) treino={rmse_train:8,.0f}  teste={rmse_test:8,.0f}\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULOS 12 E 13 — XGBOOST\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulos_12_13_xgboost(df, dataset_completo=False):\n",
-        "    \"\"\"\n",
-        "    Compara XGBoost contra o melhor Gradient Boosting (lr=0.1, n_est=300),\n",
-        "    variando regularização (reg_lambda, gamma).\n",
-        "\n",
-        "    dataset_completo=True testa a hipótese de que XGBoost compensa mais\n",
-        "    quando há muitas variáveis (79 colunas de origem do Ames, sem\n",
-        "    curadoria, 300 colunas após one-hot), confirmando que XGBoost supera\n",
-        "    Gradient Boosting nesse cenário, ao contrário do que acontece com\n",
-        "    as 15 variáveis curadas.\n",
-        "    \"\"\"\n",
-        "    if not dataset_completo:\n",
-        "        X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "        preprocess = construir_preprocessador()\n",
-        "        Xtp = preprocess.fit_transform(X_train)\n",
-        "        Xtep = preprocess.transform(X_test)\n",
-        "    else:\n",
-        "        id_cols = [\"Order\", \"PID\"]\n",
-        "        X = df.drop(columns=id_cols + [\"SalePrice\"])\n",
-        "        y = df[\"SalePrice\"]\n",
-        "        num_cols_full = X.select_dtypes(include=[np.number]).columns.tolist()\n",
-        "        cat_cols_full = X.select_dtypes(include=[\"object\"]).columns.tolist()\n",
-        "        X_train, X_test, y_train, y_test = train_test_split(\n",
-        "            X, y, test_size=0.2, random_state=RANDOM_STATE)\n",
-        "        preprocess = ColumnTransformer([\n",
-        "            (\"num\", SimpleImputer(strategy=\"median\"), num_cols_full),\n",
-        "            (\"cat\", Pipeline([(\"impute\", SimpleImputer(strategy=\"most_frequent\")),\n",
-        "                                (\"onehot\", OneHotEncoder(handle_unknown=\"ignore\"))]), cat_cols_full),\n",
-        "        ])\n",
-        "        Xtp = preprocess.fit_transform(X_train)\n",
-        "        Xtep = preprocess.transform(X_test)\n",
-        "\n",
-        "    gb = GradientBoostingRegressor(random_state=RANDOM_STATE, learning_rate=0.1,\n",
-        "                                     n_estimators=300, max_depth=3)\n",
-        "    gb.fit(Xtp, y_train)\n",
-        "    rmse_gb = np.sqrt(mean_squared_error(y_test, gb.predict(Xtep)))\n",
-        "    print(f\"Gradient Boosting: RMSE teste = {rmse_gb:,.0f}\")\n",
-        "\n",
-        "    configs = [(0, 0, \"sem regularização extra\"), (1, 0, \"lambda=1\"), (1, 1, \"lambda=1, gamma=1\")]\n",
-        "    for lam, gam, nome in configs:\n",
-        "        modelo = xgb.XGBRegressor(learning_rate=0.1, n_estimators=300, max_depth=3,\n",
-        "                                    reg_lambda=lam, gamma=gam, random_state=RANDOM_STATE,\n",
-        "                                    objective=\"reg:squarederror\", verbosity=0)\n",
-        "        modelo.fit(Xtp, y_train)\n",
-        "        rmse_xgb = np.sqrt(mean_squared_error(y_test, modelo.predict(Xtep)))\n",
-        "        print(f\"XGBoost, {nome:25s}: RMSE teste = {rmse_xgb:,.0f}\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULO 14 — OUTLIERS E VAZAMENTO DE DADOS\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulo_14_outliers(df):\n",
-        "    \"\"\"\n",
-        "    Testa o efeito de remover os outliers reais de 'Gr Liv Area' (imóveis\n",
-        "    > 4.000 pés² de área útil) do TREINO, mantendo o TESTE inalterado,\n",
-        "    para isolar o efeito da presença do outlier durante o ajuste.\n",
-        "    \"\"\"\n",
-        "    outliers_idx = df[df[\"Gr Liv Area\"] > 4000].index\n",
-        "\n",
-        "    X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "    preprocess = construir_preprocessador()\n",
-        "\n",
-        "    outliers_no_treino = X_train.index.intersection(outliers_idx)\n",
-        "    X_train_sem = X_train.drop(index=outliers_no_treino)\n",
-        "    y_train_sem = y_train.drop(index=outliers_no_treino)\n",
-        "\n",
-        "    modelos = lambda: {\n",
-        "        \"Regressao Linear\": LinearRegression(),\n",
-        "        \"Arvore de Decisao\": DecisionTreeRegressor(random_state=RANDOM_STATE),\n",
-        "        \"Random Forest\": RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200),\n",
-        "        \"Gradient Boosting\": GradientBoostingRegressor(\n",
-        "            random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300, max_depth=3),\n",
-        "    }\n",
-        "\n",
-        "    for nome_config, Xtr, ytr in [(\"Com outliers\", X_train, y_train),\n",
-        "                                    (\"Sem outliers\", X_train_sem, y_train_sem)]:\n",
-        "        print(f\"--- {nome_config} ---\")\n",
-        "        preprocess_local = construir_preprocessador()\n",
-        "        Xtrp = preprocess_local.fit_transform(Xtr)\n",
-        "        Xtep = preprocess_local.transform(X_test)\n",
-        "        for nome, modelo in modelos().items():\n",
-        "            modelo.fit(Xtrp, ytr)\n",
-        "            rmse = np.sqrt(mean_squared_error(y_test, modelo.predict(Xtep)))\n",
-        "            print(f\"  {nome:20s} RMSE teste = {rmse:,.0f}\")\n",
-        "\n",
-        "\n",
-        "def capitulo_14_vazamento_segmentado(df):\n",
-        "    \"\"\"\n",
-        "    Vazamento de dado NÃO se detecta olhando RMSE agregado, se detecta\n",
-        "    perguntando se a variável estaria disponível no momento real da\n",
-        "    previsão. 'Sale Condition' (Condição da venda) só é conhecida no\n",
-        "    momento da venda, ou depois.\n",
-        "\n",
-        "    Este teste mostra que, mesmo com RMSE agregado quase inalterado ao\n",
-        "    remover a variável, o erro SEGMENTADO para o subgrupo \"Partial\"\n",
-        "    (imóvel ainda em construção) é quase o dobro do restante, um\n",
-        "    problema real escondido pela média agregada.\n",
-        "    \"\"\"\n",
-        "    X_full = df[NUM_COLS + [c for c in CAT_COLS if c != \"Sale Condition\"] +\n",
-        "                 [\"Lot Config\", \"Sale Condition\"]].copy()\n",
-        "    y = df[\"SalePrice\"].copy()\n",
-        "    X_train, X_test, y_train, y_test = train_test_split(\n",
-        "        X_full, y, test_size=0.2, random_state=RANDOM_STATE)\n",
-        "    sale_cond_test = X_test[\"Sale Condition\"]\n",
-        "\n",
-        "    cat_sem = [c for c in CAT_COLS if c != \"Sale Condition\"]\n",
-        "    imputador = ImputadorPorGrupo(\"Lot Frontage\", [\"Neighborhood\", \"Lot Config\"])\n",
-        "    Xtr = imputador.fit_transform(X_train.copy())[NUM_COLS + cat_sem]\n",
-        "    Xte = imputador.transform(X_test.copy())[NUM_COLS + cat_sem]\n",
-        "\n",
-        "    preprocess = ColumnTransformer([\n",
-        "        (\"num\", Pipeline([(\"impute\", SimpleImputer(strategy=\"median\")),\n",
-        "                            (\"scale\", StandardScaler())]), NUM_COLS),\n",
-        "        (\"cat\", Pipeline([(\"impute\", SimpleImputer(strategy=\"most_frequent\")),\n",
-        "                            (\"onehot\", OneHotEncoder(handle_unknown=\"ignore\"))]), cat_sem),\n",
-        "    ])\n",
-        "    Xtrp = preprocess.fit_transform(Xtr)\n",
-        "    Xtep = preprocess.transform(Xte)\n",
-        "\n",
-        "    modelo = LinearRegression()\n",
-        "    modelo.fit(Xtrp, y_train)\n",
-        "    pred = modelo.predict(Xtep)\n",
-        "    erro_sq = (y_test.values - pred) ** 2\n",
-        "\n",
-        "    mask_partial = sale_cond_test.values == \"Partial\"\n",
-        "    rmse_outros = np.sqrt(erro_sq[~mask_partial].mean())\n",
-        "    rmse_partial = np.sqrt(erro_sq[mask_partial].mean())\n",
-        "    rmse_agregado = np.sqrt(erro_sq.mean())\n",
-        "\n",
-        "    print(f\"RMSE agregado: {rmse_agregado:,.0f}\")\n",
-        "    print(f\"RMSE, subgrupo 'outros' (não-Partial): {rmse_outros:,.0f}\")\n",
-        "    print(f\"RMSE, subgrupo 'Partial': {rmse_partial:,.0f}  <- quase o dobro, escondido pela média\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULO 15 — FEATURE ENGINEERING: INTERAÇÃO NÃO LINEAR\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulo_15_interacao(df):\n",
-        "    \"\"\"\n",
-        "    Compara uma combinação LINEAR ('House Age', já presente nas quinze\n",
-        "    variáveis) contra uma interação NÃO LINEAR ('Overall Qual' x\n",
-        "    'Gr Liv Area', um produto). OLS já representa qualquer combinação\n",
-        "    linear sozinho (por isso 'House Age' não ajuda OLS em nada), mas\n",
-        "    NÃO consegue representar um produto entre variáveis sem que ele\n",
-        "    venha pronto como coluna própria.\n",
-        "    \"\"\"\n",
-        "    df = df.copy()\n",
-        "    df[\"Qual x Area\"] = df[\"Overall Qual\"] * df[\"Gr Liv Area\"]\n",
-        "\n",
-        "    num_com_interacao = NUM_COLS + [\"Qual x Area\"]\n",
-        "\n",
-        "    X = df[num_com_interacao + CAT_COLS + [\"Lot Config\"]].copy()\n",
-        "    y = df[\"SalePrice\"].copy()\n",
-        "    X_train, X_test, y_train, y_test = train_test_split(\n",
-        "        X, y, test_size=0.2, random_state=RANDOM_STATE)\n",
-        "    imputador = ImputadorPorGrupo(\"Lot Frontage\", [\"Neighborhood\", \"Lot Config\"])\n",
-        "    X_train = imputador.fit_transform(X_train)\n",
-        "    X_test = imputador.transform(X_test)\n",
-        "\n",
-        "    def preparar(cols):\n",
-        "        preprocess = ColumnTransformer([\n",
-        "            (\"num\", Pipeline([(\"impute\", SimpleImputer(strategy=\"median\")),\n",
-        "                                (\"scale\", StandardScaler())]), cols),\n",
-        "            (\"cat\", Pipeline([(\"impute\", SimpleImputer(strategy=\"most_frequent\")),\n",
-        "                                (\"onehot\", OneHotEncoder(handle_unknown=\"ignore\"))]), CAT_COLS),\n",
-        "        ])\n",
-        "        Xtrp = preprocess.fit_transform(X_train[cols + CAT_COLS])\n",
-        "        Xtep = preprocess.transform(X_test[cols + CAT_COLS])\n",
-        "        return Xtrp, Xtep\n",
-        "\n",
-        "    Xtrp_sem, Xtep_sem = preparar(NUM_COLS)\n",
-        "    Xtrp_com, Xtep_com = preparar(num_com_interacao)\n",
-        "\n",
-        "    modelos = lambda: {\n",
-        "        \"Regressao Linear\": LinearRegression(),\n",
-        "        \"Arvore de Decisao\": DecisionTreeRegressor(random_state=RANDOM_STATE),\n",
-        "        \"Random Forest\": RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200),\n",
-        "        \"Gradient Boosting\": GradientBoostingRegressor(\n",
-        "            random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300, max_depth=3),\n",
-        "        \"XGBoost\": xgb.XGBRegressor(random_state=RANDOM_STATE, learning_rate=0.1,\n",
-        "                                      n_estimators=300, max_depth=3,\n",
-        "                                      objective=\"reg:squarederror\", verbosity=0),\n",
-        "    }\n",
-        "\n",
-        "    for nome, modelo in modelos().items():\n",
-        "        modelo.fit(Xtrp_sem, y_train)\n",
-        "        rmse_sem = np.sqrt(mean_squared_error(y_test, modelo.predict(Xtep_sem)))\n",
-        "        modelo2 = modelos()[nome]\n",
-        "        modelo2.fit(Xtrp_com, y_train)\n",
-        "        rmse_com = np.sqrt(mean_squared_error(y_test, modelo2.predict(Xtep_com)))\n",
-        "        ganho_pct = (rmse_com - rmse_sem) / rmse_sem * 100\n",
-        "        print(f\"{nome:20s} sem={rmse_sem:9,.0f}  com={rmse_com:9,.0f}  ganho={ganho_pct:+.1f}%\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULO 16 — DADOS NÃO ESTACIONÁRIOS (CRISE DE 2008)\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulo_16_nao_estacionario(df):\n",
-        "    \"\"\"\n",
-        "    Isola o efeito real de mudança de regime econômico, separando dois\n",
-        "    testes: um DENTRO do período de treino (pré-crise, não visto), outro\n",
-        "    FORA dele (pós-crise). A diferença entre os dois, não entre treino e\n",
-        "    teste, é o que mede não estacionariedade de verdade.\n",
-        "    \"\"\"\n",
-        "    pre_crise = df[\"Yr Sold\"] <= 2007\n",
-        "    pos_crise = df[\"Yr Sold\"] >= 2008\n",
-        "\n",
-        "    X = df[NUM_COLS + CAT_COLS + [\"Lot Config\"]].copy()\n",
-        "    y = df[\"SalePrice\"].copy()\n",
-        "    X_pre, y_pre = X[pre_crise].copy(), y[pre_crise].copy()\n",
-        "    X_pos, y_pos = X[pos_crise].copy(), y[pos_crise].copy()\n",
-        "\n",
-        "    X_train, X_test_dentro, y_train, y_test_dentro = train_test_split(\n",
-        "        X_pre, y_pre, test_size=0.2, random_state=RANDOM_STATE)\n",
-        "\n",
-        "    imputador = ImputadorPorGrupo(\"Lot Frontage\", [\"Neighborhood\", \"Lot Config\"])\n",
-        "    X_train_i = imputador.fit_transform(X_train.copy())[NUM_COLS + CAT_COLS]\n",
-        "    X_test_dentro_i = imputador.transform(X_test_dentro.copy())[NUM_COLS + CAT_COLS]\n",
-        "    X_pos_i = imputador.transform(X_pos.copy())[NUM_COLS + CAT_COLS]\n",
-        "\n",
-        "    preprocess = construir_preprocessador()\n",
-        "    Xtrp = preprocess.fit_transform(X_train_i)\n",
-        "    Xte_dentro_p = preprocess.transform(X_test_dentro_i)\n",
-        "    Xte_pos_p = preprocess.transform(X_pos_i)\n",
-        "\n",
-        "    modelos = {\n",
-        "        \"Regressao Linear\": LinearRegression(),\n",
-        "        \"Arvore de Decisao\": DecisionTreeRegressor(random_state=RANDOM_STATE),\n",
-        "        \"Random Forest\": RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200),\n",
-        "        \"Gradient Boosting\": GradientBoostingRegressor(\n",
-        "            random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300, max_depth=3),\n",
-        "        \"XGBoost\": xgb.XGBRegressor(random_state=RANDOM_STATE, learning_rate=0.1,\n",
-        "                                      n_estimators=300, max_depth=3,\n",
-        "                                      objective=\"reg:squarederror\", verbosity=0),\n",
-        "    }\n",
-        "    for nome, modelo in modelos.items():\n",
-        "        modelo.fit(Xtrp, y_train)\n",
-        "        rmse_dentro = np.sqrt(mean_squared_error(y_test_dentro, modelo.predict(Xte_dentro_p)))\n",
-        "        rmse_fora = np.sqrt(mean_squared_error(y_pos, modelo.predict(Xte_pos_p)))\n",
-        "        gap_real = (rmse_fora - rmse_dentro) / rmse_dentro * 100\n",
-        "        print(f\"{nome:20s} dentro={rmse_dentro:9,.0f}  fora={rmse_fora:9,.0f}  gap real={gap_real:+6.1f}%\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULO 17 — HETEROCEDASTICIDADE: BREUSCH-PAGAN E WLS\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulo_17_heterocedasticidade(df):\n",
-        "    \"\"\"\n",
-        "    Aplica o teste de Breusch-Pagan (geral, e isolando 'Bairro'), e a\n",
-        "    correção por Mínimos Quadrados Ponderados (WLS), com peso igual ao\n",
-        "    inverso da variância do resíduo estimada por bairro.\n",
-        "\n",
-        "    Resultado central: WLS corrige a validade estatística dos\n",
-        "    coeficientes (erro-padrão, IC), mas não elimina a heterocedasticidade\n",
-        "    detectada pelo teste, nem melhora o RMSE de forma relevante — dois\n",
-        "    problemas diferentes, duas soluções diferentes.\n",
-        "    \"\"\"\n",
-        "    X_full = df[NUM_COLS + CAT_COLS + [\"Lot Config\"]].copy()\n",
-        "    y = df[\"SalePrice\"].copy()\n",
-        "    X_train, X_test, y_train, y_test = train_test_split(\n",
-        "        X_full, y, test_size=0.2, random_state=RANDOM_STATE)\n",
-        "\n",
-        "    bairro_train = X_train[\"Neighborhood\"].copy()\n",
-        "    bairro_test = X_test[\"Neighborhood\"].copy()\n",
-        "\n",
-        "    imputador = ImputadorPorGrupo(\"Lot Frontage\", [\"Neighborhood\", \"Lot Config\"])\n",
-        "    X_train_i = imputador.fit_transform(X_train.copy())[NUM_COLS + CAT_COLS]\n",
-        "    X_test_i = imputador.transform(X_test.copy())[NUM_COLS + CAT_COLS]\n",
-        "\n",
-        "    preprocess = construir_preprocessador(drop_first=True)\n",
-        "    Xtrp = preprocess.fit_transform(X_train_i)\n",
-        "    Xtep = preprocess.transform(X_test_i)\n",
-        "    fn = preprocess.get_feature_names_out()\n",
-        "\n",
-        "    Xtr_sm = sm.add_constant(Xtrp)\n",
-        "    Xte_sm = sm.add_constant(Xtep, has_constant=\"add\")\n",
-        "\n",
-        "    ols = sm.OLS(y_train.values, Xtr_sm).fit()\n",
-        "    resid_ols = ols.resid\n",
-        "\n",
-        "    print(\"=== Breusch-Pagan geral (OLS) ===\")\n",
-        "    lm, lm_p, _, _ = het_breuschpagan(resid_ols, Xtr_sm)\n",
-        "    print(f\"LM: {lm:.2f}  p-valor: {lm_p:.2e}\")\n",
-        "\n",
-        "    idx_bairro = [i for i, f in enumerate(fn) if f.startswith(\"cat__Neighborhood\")]\n",
-        "    X_bairro_sm = sm.add_constant(Xtrp[:, idx_bairro])\n",
-        "    lm2, lm2_p, _, _ = het_breuschpagan(resid_ols, X_bairro_sm)\n",
-        "    print(f\"\\n=== Breusch-Pagan, só Bairro (OLS) ===\\nLM: {lm2:.2f}  p-valor: {lm2_p:.2e}\")\n",
-        "\n",
-        "    # WLS: peso = 1 / variancia estimada por bairro\n",
-        "    var_por_bairro = pd.Series(resid_ols ** 2).groupby(bairro_train.values).transform(\"mean\")\n",
-        "    pesos = 1 / var_por_bairro.values\n",
-        "    wls = sm.WLS(y_train.values, Xtr_sm, weights=pesos).fit()\n",
-        "    resid_wls = y_train.values - wls.predict(Xtr_sm)\n",
-        "\n",
-        "    lm3, lm3_p, _, _ = het_breuschpagan(resid_wls, X_bairro_sm)\n",
-        "    print(f\"\\n=== Breusch-Pagan, só Bairro (após WLS) ===\\nLM: {lm3:.2f}  p-valor: {lm3_p:.2e}\")\n",
-        "\n",
-        "    rmse_ols = np.sqrt(mean_squared_error(y_test, ols.predict(Xte_sm)))\n",
-        "    rmse_wls = np.sqrt(mean_squared_error(y_test, wls.predict(Xte_sm)))\n",
-        "    print(f\"\\nRMSE teste, OLS: {rmse_ols:,.0f}\")\n",
-        "    print(f\"RMSE teste, WLS: {rmse_wls:,.0f}\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# EXECUÇÃO\n",
-        "# =============================================================================\n",
-        "\n",
-        "if __name__ == \"__main__\":\n",
-        "    df = carregar_e_preparar_dados()\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULO 3 — Treino/teste, quatro algoritmos\\n\" + \"=\" * 70)\n",
-        "    capitulo_3_comparacao_inicial(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULOS 4 E 5 — OLS, Ridge, Elastic Net\\n\" + \"=\" * 70)\n",
-        "    capitulos_4_5_regressao_linear(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULOS 6 E 7 — Árvore de Decisão\\n\" + \"=\" * 70)\n",
-        "    capitulos_6_7_arvore_decisao(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULOS 8 E 9 — Bagging x Random Forest\\n\" + \"=\" * 70)\n",
-        "    capitulos_8_9_random_forest(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULOS 10 E 11 — Gradient Boosting\\n\" + \"=\" * 70)\n",
-        "    capitulos_10_11_gradient_boosting(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULOS 12 E 13 — XGBoost (15 variáveis)\\n\" + \"=\" * 70)\n",
-        "    capitulos_12_13_xgboost(df, dataset_completo=False)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULOS 12 E 13 — XGBoost (dataset completo, 79 variáveis)\\n\" + \"=\" * 70)\n",
-        "    capitulos_12_13_xgboost(df, dataset_completo=True)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULO 14 — Outliers\\n\" + \"=\" * 70)\n",
-        "    capitulo_14_outliers(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULO 14 — Vazamento, erro segmentado\\n\" + \"=\" * 70)\n",
-        "    capitulo_14_vazamento_segmentado(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULO 15 — Interação não linear\\n\" + \"=\" * 70)\n",
-        "    capitulo_15_interacao(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULO 16 — Não estacionariedade (crise de 2008)\\n\" + \"=\" * 70)\n",
-        "    capitulo_16_nao_estacionario(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULO 17 — Breusch-Pagan e WLS\\n\" + \"=\" * 70)\n",
-        "    capitulo_17_heterocedasticidade(df)"
-      ]
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "import pandas as pd\n",
-        "df = pd.read_csv('sample_data/AmesHousing.csv')\n",
-        "print(df.shape)"
-      ],
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "ELu-7NPxEuU5",
-        "outputId": "e359969c-3a7f-4b2e-b4da-0a3327dca26c"
-      },
-      "execution_count": 3,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "(2930, 82)\n"
-          ]
-        }
-      ]
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "# -*- coding: utf-8 -*-\n",
-        "\"\"\"\n",
-        "=============================================================================\n",
-        " CINCO ALGORITMOS, UMA PERGUNTA\n",
-        " Por Que os Modelos de Regressão Discordam\n",
-        " Matemática para o Século XXI, Volume Especial - Michel Janos\n",
-        "\n",
-        " Código completo, comentado, capítulo por capítulo.\n",
-        " Dataset: Ames Housing (AmesHousing.csv)\n",
-        "\n",
-        " Requisitos:\n",
-        "   pip install pandas numpy scikit-learn statsmodels scipy xgboost --break-system-packages\n",
-        "=============================================================================\n",
-        "\"\"\"\n",
-        "\n",
-        "import pandas as pd\n",
-        "import numpy as np\n",
-        "import statsmodels.api as sm\n",
-        "from statsmodels.stats.diagnostic import het_breuschpagan\n",
-        "from statsmodels.stats.outliers_influence import variance_inflation_factor\n",
-        "from scipy.stats import spearmanr\n",
-        "\n",
-        "from sklearn.model_selection import train_test_split\n",
-        "from sklearn.base import BaseEstimator, TransformerMixin\n",
-        "from sklearn.linear_model import LinearRegression, RidgeCV, ElasticNetCV\n",
-        "from sklearn.tree import DecisionTreeRegressor\n",
-        "from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor\n",
-        "from sklearn.preprocessing import OneHotEncoder, StandardScaler\n",
-        "from sklearn.compose import ColumnTransformer\n",
-        "from sklearn.pipeline import Pipeline\n",
-        "from sklearn.impute import SimpleImputer\n",
-        "from sklearn.metrics import mean_squared_error\n",
-        "from sklearn.inspection import permutation_importance\n",
-        "\n",
-        "import xgboost as xgb\n",
-        "\n",
-        "RANDOM_STATE = 42\n",
-        "CAMINHO_CSV = \"sample_data/AmesHousing.csv\"  # ajuste o caminho conforme necessário\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULO 2 — VALORES AUSENTES, E A REDUÇÃO PARA QUINZE VARIÁVEIS\n",
-        "# =============================================================================\n",
-        "\n",
-        "class ImputadorPorGrupo(BaseEstimator, TransformerMixin):\n",
-        "    \"\"\"\n",
-        "    Transformador customizado do scikit-learn (BaseEstimator + TransformerMixin)\n",
-        "    para imputação por grupo. O scikit-learn não tem, nativamente, uma classe\n",
-        "    pronta para isso.\n",
-        "\n",
-        "    Usado para 'Lot Frontage' (Testada do lote), diagnosticada como MAR\n",
-        "    (Missing At Random): a ausência depende de 'Neighborhood' (Bairro) e\n",
-        "    'Lot Config' (Configuração de lote), variáveis já observadas, não do\n",
-        "    próprio valor da testada.\n",
-        "\n",
-        "    IMPORTANTE: o fit() é chamado SÓ sobre o treino, e as medianas calculadas\n",
-        "    ali são aplicadas também ao teste, evitando vazamento de dado entre os\n",
-        "    dois conjuntos.\n",
-        "    \"\"\"\n",
-        "    def __init__(self, coluna_alvo, colunas_grupo):\n",
-        "        self.coluna_alvo = coluna_alvo\n",
-        "        self.colunas_grupo = colunas_grupo\n",
-        "\n",
-        "    def fit(self, X, y=None):\n",
-        "        df = X.copy()\n",
-        "        self.mediana_geral_ = df[self.coluna_alvo].median()\n",
-        "        self.medianas_grupo_ = df.groupby(self.colunas_grupo)[self.coluna_alvo].median()\n",
-        "        return self\n",
-        "\n",
-        "    def transform(self, X):\n",
-        "        df = X.copy()\n",
-        "        mask = df[self.coluna_alvo].isna()\n",
-        "        if mask.any():\n",
-        "            chaves = df.loc[mask, self.colunas_grupo].apply(tuple, axis=1)\n",
-        "            valores = chaves.map(self.medianas_grupo_).fillna(self.mediana_geral_)\n",
-        "            df.loc[mask, self.coluna_alvo] = valores.values\n",
-        "        return df\n",
-        "\n",
-        "\n",
-        "def carregar_e_preparar_dados(caminho_csv=CAMINHO_CSV):\n",
-        "    \"\"\"\n",
-        "    Carrega o Ames Housing e aplica as decisões de tratamento definidas\n",
-        "    no Capítulo 2:\n",
-        "      - 'House Age' (Idade do imóvel na venda), Feature Engineering:\n",
-        "        Yr Sold - Year Built, uma combinação LINEAR de duas colunas já\n",
-        "        existentes (ver Capítulo 15: por isso não ajuda OLS, só ajuda\n",
-        "        levemente os algoritmos de árvore).\n",
-        "      - Linha isolada com 'Garage Cars'/'Garage Area' ausentes (não\n",
-        "        estrutural, imóvel com garagem real, só o dado numérico faltando)\n",
-        "        é descartada, por representar 0,03% do dataset (Capítulo 2).\n",
-        "      - 'Bsmt Qual' (Qualidade do porão): ausência ESTRUTURAL (casa sem\n",
-        "        porão), recodificada como categoria própria \"SemPorao\", não\n",
-        "        imputada estatisticamente.\n",
-        "      - 'Total Bsmt SF': 1 valor ausente, estrutural, preenchido com 0.\n",
-        "    \"\"\"\n",
-        "    df = pd.read_csv(caminho_csv)\n",
-        "\n",
-        "    df[\"House Age\"] = df[\"Yr Sold\"] - df[\"Year Built\"]\n",
-        "    df = df.drop(index=df[df[\"Garage Cars\"].isna()].index).reset_index(drop=True)\n",
-        "    df[\"Bsmt Qual\"] = df[\"Bsmt Qual\"].fillna(\"SemPorao\")\n",
-        "    df[\"Total Bsmt SF\"] = df[\"Total Bsmt SF\"].fillna(0)\n",
-        "\n",
-        "    return df\n",
-        "\n",
-        "\n",
-        "# As quinze variáveis do livro: onze numéricas + quatro categóricas\n",
-        "NUM_COLS = [\n",
-        "    \"Overall Qual\",\n",
-        "    \"Gr Liv Area\",\n",
-        "    \"Garage Cars\",\n",
-        "    \"Garage Area\",\n",
-        "    \"Total Bsmt SF\",\n",
-        "    \"Year Built\",\n",
-        "    \"Full Bath\",\n",
-        "    \"Lot Frontage\",\n",
-        "    \"Yr Sold\",\n",
-        "    \"Misc Val\",\n",
-        "    \"House Age\",\n",
-        "]\n",
-        "CAT_COLS = [\n",
-        "    \"Neighborhood\",\n",
-        "    \"Bsmt Qual\",\n",
-        "    \"Central Air\",\n",
-        "    \"Sale Condition\",\n",
-        "]\n",
-        "\n",
-        "\n",
-        "def construir_preprocessador(drop_first=False):\n",
-        "    \"\"\"\n",
-        "    Pipeline de pré-processamento comum a todos os capítulos.\n",
-        "    Numéricas: imputação por mediana + padronização (StandardScaler).\n",
-        "    Categóricas: imputação por valor mais frequente + codificação one-hot.\n",
-        "\n",
-        "    drop_first=True é usado quando precisamos de matriz de posto completo\n",
-        "    (ex: para statsmodels OLS com constante, Capítulo 5 e 17).\n",
-        "    \"\"\"\n",
-        "    return ColumnTransformer([\n",
-        "        (\"num\", Pipeline([\n",
-        "            (\"impute\", SimpleImputer(strategy=\"median\")),\n",
-        "            (\"scale\", StandardScaler()),\n",
-        "        ]), NUM_COLS),\n",
-        "        (\"cat\", Pipeline([\n",
-        "            (\"impute\", SimpleImputer(strategy=\"most_frequent\")),\n",
-        "            (\"onehot\", OneHotEncoder(handle_unknown=\"ignore\",\n",
-        "                                       drop=\"first\" if drop_first else None)),\n",
-        "        ]), CAT_COLS),\n",
-        "    ])\n",
-        "\n",
-        "\n",
-        "def preparar_treino_teste(df, test_size=0.2, random_state=RANDOM_STATE):\n",
-        "    \"\"\"\n",
-        "    Separação treino/teste (Capítulo 3), com a imputação por grupo de\n",
-        "    'Lot Frontage' ajustada SÓ no treino, para não vazar informação do\n",
-        "    teste para dentro da imputação.\n",
-        "    \"\"\"\n",
-        "    X = df[NUM_COLS + CAT_COLS + [\"Lot Config\"]].copy()\n",
-        "    y = df[\"SalePrice\"].copy()\n",
-        "\n",
-        "    X_train, X_test, y_train, y_test = train_test_split(\n",
-        "        X, y, test_size=test_size, random_state=random_state)\n",
-        "\n",
-        "    imputador = ImputadorPorGrupo(\"Lot Frontage\", [\"Neighborhood\", \"Lot Config\"])\n",
-        "    X_train = imputador.fit_transform(X_train)\n",
-        "    X_test = imputador.transform(X_test)\n",
-        "\n",
-        "    X_train = X_train[NUM_COLS + CAT_COLS]\n",
-        "    X_test = X_test[NUM_COLS + CAT_COLS]\n",
-        "\n",
-        "    return X_train, X_test, y_train, y_test\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULO 3 — TREINO/TESTE, CROSS-VALIDATION, BAGGING E BOOSTING\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulo_3_comparacao_inicial(df):\n",
-        "    X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "    preprocess = construir_preprocessador()\n",
-        "\n",
-        "    modelos = {\n",
-        "        \"Regressao Linear\": LinearRegression(),\n",
-        "        \"Arvore de Decisao\": DecisionTreeRegressor(random_state=RANDOM_STATE),\n",
-        "        \"Random Forest\": RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200),\n",
-        "        \"Gradient Boosting\": GradientBoostingRegressor(\n",
-        "            random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300, max_depth=3),\n",
-        "    }\n",
-        "\n",
-        "    resultados = {}\n",
-        "    for nome, modelo in modelos.items():\n",
-        "        pipe = Pipeline([(\"prep\", preprocess), (\"model\", modelo)])\n",
-        "        pipe.fit(X_train, y_train)\n",
-        "        rmse_train = np.sqrt(mean_squared_error(y_train, pipe.predict(X_train)))\n",
-        "        rmse_test = np.sqrt(mean_squared_error(y_test, pipe.predict(X_test)))\n",
-        "        gap = (rmse_test - rmse_train) / rmse_train * 100\n",
-        "        resultados[nome] = (rmse_train, rmse_test, gap)\n",
-        "        print(f\"{nome:20s} treino={rmse_train:9,.0f}  teste={rmse_test:9,.0f}  gap={gap:+7.1f}%\")\n",
-        "\n",
-        "    return resultados\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULOS 4 E 5 — OLS, RIDGE, ELASTIC NET, MULTICOLINEARIDADE\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulos_4_5_regressao_linear(df):\n",
-        "    X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "    preprocess = construir_preprocessador(drop_first=True)\n",
-        "\n",
-        "    X_train_proc = preprocess.fit_transform(X_train)\n",
-        "    X_test_proc = preprocess.transform(X_test)\n",
-        "    feature_names = preprocess.get_feature_names_out()\n",
-        "\n",
-        "    X_train_sm = sm.add_constant(X_train_proc)\n",
-        "    ols_sm = sm.OLS(y_train.values, X_train_sm).fit()\n",
-        "\n",
-        "    idx_num = [i for i, f in enumerate(feature_names) if f.startswith(\"num__\")]\n",
-        "    nomes_num = [f.replace(\"num__\", \"\") for f in feature_names if f.startswith(\"num__\")]\n",
-        "    coefs = ols_sm.params[1:][idx_num]\n",
-        "    ci = ols_sm.conf_int()[1:][idx_num]\n",
-        "    ols_ci = pd.DataFrame({\"coef\": coefs, \"ci_low\": ci[:, 0], \"ci_high\": ci[:, 1]},\n",
-        "                            index=nomes_num)\n",
-        "    print(\"=== OLS: coeficientes e IC 95% (variáveis numéricas) ===\")\n",
-        "    print(ols_ci.round(1))\n",
-        "\n",
-        "    Xnum = X_train[NUM_COLS].copy()\n",
-        "    for c in NUM_COLS:\n",
-        "        Xnum[c] = Xnum[c].fillna(Xnum[c].median())\n",
-        "    Xnum_std = (Xnum - Xnum.mean()) / Xnum.std()\n",
-        "    Xnum_std = sm.add_constant(Xnum_std)\n",
-        "    print(\"\\n=== VIF de cada variável numérica ===\")\n",
-        "    for i, col in enumerate(Xnum_std.columns):\n",
-        "        if col == \"const\":\n",
-        "            continue\n",
-        "        vif = variance_inflation_factor(Xnum_std.values, i)\n",
-        "        print(f\"{col:22s} VIF = {vif:8.2f}\")\n",
-        "\n",
-        "    modelos = {\n",
-        "        \"OLS\": LinearRegression(),\n",
-        "        \"Ridge\": RidgeCV(alphas=np.logspace(-2, 4, 50)),\n",
-        "        \"ElasticNet\": ElasticNetCV(l1_ratio=[.1, .3, .5, .7, .9, .95, .99, 1],\n",
-        "                                     alphas=np.logspace(-4, 2, 80),\n",
-        "                                     max_iter=200000, tol=1e-3, random_state=RANDOM_STATE),\n",
-        "    }\n",
-        "    print(\"\\n=== RMSE, OLS x Ridge x Elastic Net ===\")\n",
-        "    for nome, modelo in modelos.items():\n",
-        "        pipe = Pipeline([(\"prep\", preprocess), (\"model\", modelo)])\n",
-        "        pipe.fit(X_train, y_train)\n",
-        "        rmse_train = np.sqrt(mean_squared_error(y_train, pipe.predict(X_train)))\n",
-        "        rmse_test = np.sqrt(mean_squared_error(y_test, pipe.predict(X_test)))\n",
-        "        print(f\"{nome:12s} treino={rmse_train:9,.0f}  teste={rmse_test:9,.0f}\")\n",
-        "\n",
-        "    return ols_ci\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULOS 6 E 7 — ÁRVORE DE DECISÃO (REDUÇÃO DE VARIÂNCIA)\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulos_6_7_arvore_decisao(df):\n",
-        "    X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "    preprocess = construir_preprocessador()\n",
-        "\n",
-        "    Xtp = preprocess.fit_transform(X_train)\n",
-        "    Xtep = preprocess.transform(X_test)\n",
-        "    fn = preprocess.get_feature_names_out()\n",
-        "\n",
-        "    arvore = DecisionTreeRegressor(random_state=RANDOM_STATE)\n",
-        "    arvore.fit(Xtp, y_train)\n",
-        "\n",
-        "    rmse_train = np.sqrt(mean_squared_error(y_train, arvore.predict(Xtp)))\n",
-        "    rmse_test = np.sqrt(mean_squared_error(y_test, arvore.predict(Xtep)))\n",
-        "    print(f\"Árvore sem limite: treino={rmse_train:,.0f}  teste={rmse_test:,.0f}\")\n",
-        "\n",
-        "    importancias = pd.Series(arvore.feature_importances_, index=fn)\n",
-        "    bairro_cols = [f for f in fn if f.startswith(\"cat__Neighborhood\")]\n",
-        "    num_feats = [f for f in fn if f.startswith(\"num__\")]\n",
-        "    print(f\"\\nImportância total, variáveis numéricas: {importancias[num_feats].sum():.4f}\")\n",
-        "    print(f\"Importância total, Bairro (28 dummies somadas): {importancias[bairro_cols].sum():.4f}\")\n",
-        "    print(f\"Colunas de Bairro usadas: {(importancias[bairro_cols] > 0).sum()} de {len(bairro_cols)}\")\n",
-        "\n",
-        "    return arvore\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULOS 8 E 9 — BAGGING VS RANDOM FOREST COMPLETO\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulos_8_9_random_forest(df):\n",
-        "    X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "    preprocess = construir_preprocessador()\n",
-        "    Xtp = preprocess.fit_transform(X_train)\n",
-        "    Xtep = preprocess.transform(X_test)\n",
-        "\n",
-        "    configs = [\n",
-        "        (1.0, \"Bagging puro (default do scikit-learn p/ regressão)\"),\n",
-        "        (\"sqrt\", \"Random Forest completo (Breiman, max_features='sqrt')\"),\n",
-        "        (5, \"Recomendação p/3 de Breiman (p=15 → 5)\"),\n",
-        "    ]\n",
-        "\n",
-        "    for max_feat, nome in configs:\n",
-        "        rf = RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200,\n",
-        "                                     max_features=max_feat)\n",
-        "        rf.fit(Xtp, y_train)\n",
-        "        rmse_test = np.sqrt(mean_squared_error(y_test, rf.predict(Xtep)))\n",
-        "\n",
-        "        preds_arvores = np.array([t.predict(Xtep) for t in rf.estimators_])\n",
-        "        idx_amostra = np.random.RandomState(0).choice(len(y_test), size=200, replace=False)\n",
-        "        corr = np.corrcoef(preds_arvores[:, idx_amostra])\n",
-        "        rho = (corr.sum() - len(corr)) / (len(corr) ** 2 - len(corr))\n",
-        "\n",
-        "        print(f\"{nome:55s} RMSE teste={rmse_test:9,.0f}  rho={rho:.3f}\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULOS 10 E 11 — GRADIENT BOOSTING\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulos_10_11_gradient_boosting(df):\n",
-        "    X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "    preprocess = construir_preprocessador()\n",
-        "    Xtp = preprocess.fit_transform(X_train)\n",
-        "    Xtep = preprocess.transform(X_test)\n",
-        "\n",
-        "    configs = [\n",
-        "        (0.1, 100, \"padrão do scikit-learn\"),\n",
-        "        (1.0, 100, \"sem encolhimento (nu=1)\"),\n",
-        "        (0.01, 100, \"encolhimento forte, poucas árvores\"),\n",
-        "        (0.01, 1000, \"encolhimento forte, muitas árvores\"),\n",
-        "        (0.1, 300, \"padrão, mais árvores (melhor encontrado)\"),\n",
-        "        (0.05, 300, \"encolhimento moderado, mais árvores\"),\n",
-        "    ]\n",
-        "    for lr, n_est, nome in configs:\n",
-        "        gb = GradientBoostingRegressor(random_state=RANDOM_STATE, learning_rate=lr,\n",
-        "                                         n_estimators=n_est, max_depth=3)\n",
-        "        gb.fit(Xtp, y_train)\n",
-        "        rmse_train = np.sqrt(mean_squared_error(y_train, gb.predict(Xtp)))\n",
-        "        rmse_test = np.sqrt(mean_squared_error(y_test, gb.predict(Xtep)))\n",
-        "        print(f\"lr={lr:<6} n_est={n_est:<5} ({nome:38s}) treino={rmse_train:8,.0f}  teste={rmse_test:8,.0f}\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULOS 12 E 13 — XGBOOST\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulos_12_13_xgboost(df, dataset_completo=False):\n",
-        "    if not dataset_completo:\n",
-        "        X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "        preprocess = construir_preprocessador()\n",
-        "        Xtp = preprocess.fit_transform(X_train)\n",
-        "        Xtep = preprocess.transform(X_test)\n",
-        "    else:\n",
-        "        id_cols = [\"Order\", \"PID\"]\n",
-        "        X = df.drop(columns=id_cols + [\"SalePrice\"])\n",
-        "        y = df[\"SalePrice\"]\n",
-        "        num_cols_full = X.select_dtypes(include=[np.number]).columns.tolist()\n",
-        "        cat_cols_full = X.select_dtypes(include=[\"object\"]).columns.tolist()\n",
-        "        X_train, X_test, y_train, y_test = train_test_split(\n",
-        "            X, y, test_size=0.2, random_state=RANDOM_STATE)\n",
-        "        preprocess = ColumnTransformer([\n",
-        "            (\"num\", SimpleImputer(strategy=\"median\"), num_cols_full),\n",
-        "            (\"cat\", Pipeline([(\"impute\", SimpleImputer(strategy=\"most_frequent\")),\n",
-        "                                (\"onehot\", OneHotEncoder(handle_unknown=\"ignore\"))]), cat_cols_full),\n",
-        "        ])\n",
-        "        Xtp = preprocess.fit_transform(X_train)\n",
-        "        Xtep = preprocess.transform(X_test)\n",
-        "\n",
-        "    gb = GradientBoostingRegressor(random_state=RANDOM_STATE, learning_rate=0.1,\n",
-        "                                     n_estimators=300, max_depth=3)\n",
-        "    gb.fit(Xtp, y_train)\n",
-        "    rmse_gb = np.sqrt(mean_squared_error(y_test, gb.predict(Xtep)))\n",
-        "    print(f\"Gradient Boosting: RMSE teste = {rmse_gb:,.0f}\")\n",
-        "\n",
-        "    configs = [(0, 0, \"sem regularização extra\"), (1, 0, \"lambda=1\"), (1, 1, \"lambda=1, gamma=1\")]\n",
-        "    for lam, gam, nome in configs:\n",
-        "        modelo = xgb.XGBRegressor(learning_rate=0.1, n_estimators=300, max_depth=3,\n",
-        "                                    reg_lambda=lam, gamma=gam, random_state=RANDOM_STATE,\n",
-        "                                    objective=\"reg:squarederror\", verbosity=0)\n",
-        "        modelo.fit(Xtp, y_train)\n",
-        "        rmse_xgb = np.sqrt(mean_squared_error(y_test, modelo.predict(Xtep)))\n",
-        "        print(f\"XGBoost, {nome:25s}: RMSE teste = {rmse_xgb:,.0f}\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULO 14 — OUTLIERS E VAZAMENTO DE DADOS\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulo_14_outliers(df):\n",
-        "    outliers_idx = df[df[\"Gr Liv Area\"] > 4000].index\n",
-        "\n",
-        "    X_train, X_test, y_train, y_test = preparar_treino_teste(df)\n",
-        "\n",
-        "    outliers_no_treino = X_train.index.intersection(outliers_idx)\n",
-        "    X_train_sem = X_train.drop(index=outliers_no_treino)\n",
-        "    y_train_sem = y_train.drop(index=outliers_no_treino)\n",
-        "\n",
-        "    modelos = lambda: {\n",
-        "        \"Regressao Linear\": LinearRegression(),\n",
-        "        \"Arvore de Decisao\": DecisionTreeRegressor(random_state=RANDOM_STATE),\n",
-        "        \"Random Forest\": RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200),\n",
-        "        \"Gradient Boosting\": GradientBoostingRegressor(\n",
-        "            random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300, max_depth=3),\n",
-        "    }\n",
-        "\n",
-        "    for nome_config, Xtr, ytr in [(\"Com outliers\", X_train, y_train),\n",
-        "                                    (\"Sem outliers\", X_train_sem, y_train_sem)]:\n",
-        "        print(f\"--- {nome_config} ---\")\n",
-        "        preprocess_local = construir_preprocessador()\n",
-        "        Xtrp = preprocess_local.fit_transform(Xtr)\n",
-        "        Xtep = preprocess_local.transform(X_test)\n",
-        "        for nome, modelo in modelos().items():\n",
-        "            modelo.fit(Xtrp, ytr)\n",
-        "            rmse = np.sqrt(mean_squared_error(y_test, modelo.predict(Xtep)))\n",
-        "            print(f\"  {nome:20s} RMSE teste = {rmse:,.0f}\")\n",
-        "\n",
-        "\n",
-        "def capitulo_14_vazamento_segmentado(df):\n",
-        "    X_full = df[NUM_COLS + [c for c in CAT_COLS if c != \"Sale Condition\"] +\n",
-        "                 [\"Lot Config\", \"Sale Condition\"]].copy()\n",
-        "    y = df[\"SalePrice\"].copy()\n",
-        "    X_train, X_test, y_train, y_test = train_test_split(\n",
-        "        X_full, y, test_size=0.2, random_state=RANDOM_STATE)\n",
-        "    sale_cond_test = X_test[\"Sale Condition\"]\n",
-        "\n",
-        "    cat_sem = [c for c in CAT_COLS if c != \"Sale Condition\"]\n",
-        "    imputador = ImputadorPorGrupo(\"Lot Frontage\", [\"Neighborhood\", \"Lot Config\"])\n",
-        "    Xtr = imputador.fit_transform(X_train.copy())[NUM_COLS + cat_sem]\n",
-        "    Xte = imputador.transform(X_test.copy())[NUM_COLS + cat_sem]\n",
-        "\n",
-        "    preprocess = ColumnTransformer([\n",
-        "        (\"num\", Pipeline([(\"impute\", SimpleImputer(strategy=\"median\")),\n",
-        "                            (\"scale\", StandardScaler())]), NUM_COLS),\n",
-        "        (\"cat\", Pipeline([(\"impute\", SimpleImputer(strategy=\"most_frequent\")),\n",
-        "                            (\"onehot\", OneHotEncoder(handle_unknown=\"ignore\"))]), cat_sem),\n",
-        "    ])\n",
-        "    Xtrp = preprocess.fit_transform(Xtr)\n",
-        "    Xtep = preprocess.transform(Xte)\n",
-        "\n",
-        "    modelo = LinearRegression()\n",
-        "    modelo.fit(Xtrp, y_train)\n",
-        "    pred = modelo.predict(Xtep)\n",
-        "    erro_sq = (y_test.values - pred) ** 2\n",
-        "\n",
-        "    mask_partial = sale_cond_test.values == \"Partial\"\n",
-        "    rmse_outros = np.sqrt(erro_sq[~mask_partial].mean())\n",
-        "    rmse_partial = np.sqrt(erro_sq[mask_partial].mean())\n",
-        "    rmse_agregado = np.sqrt(erro_sq.mean())\n",
-        "\n",
-        "    print(f\"RMSE agregado: {rmse_agregado:,.0f}\")\n",
-        "    print(f\"RMSE, subgrupo 'outros' (não-Partial): {rmse_outros:,.0f}\")\n",
-        "    print(f\"RMSE, subgrupo 'Partial': {rmse_partial:,.0f}  <- quase o dobro, escondido pela média\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULO 15 — FEATURE ENGINEERING: INTERAÇÃO NÃO LINEAR\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulo_15_interacao(df):\n",
-        "    df = df.copy()\n",
-        "    df[\"Qual x Area\"] = df[\"Overall Qual\"] * df[\"Gr Liv Area\"]\n",
-        "\n",
-        "    num_com_interacao = NUM_COLS + [\"Qual x Area\"]\n",
-        "\n",
-        "    X = df[num_com_interacao + CAT_COLS + [\"Lot Config\"]].copy()\n",
-        "    y = df[\"SalePrice\"].copy()\n",
-        "    X_train, X_test, y_train, y_test = train_test_split(\n",
-        "        X, y, test_size=0.2, random_state=RANDOM_STATE)\n",
-        "    imputador = ImputadorPorGrupo(\"Lot Frontage\", [\"Neighborhood\", \"Lot Config\"])\n",
-        "    X_train = imputador.fit_transform(X_train)\n",
-        "    X_test = imputador.transform(X_test)\n",
-        "\n",
-        "    def preparar(cols):\n",
-        "        preprocess = ColumnTransformer([\n",
-        "            (\"num\", Pipeline([(\"impute\", SimpleImputer(strategy=\"median\")),\n",
-        "                                (\"scale\", StandardScaler())]), cols),\n",
-        "            (\"cat\", Pipeline([(\"impute\", SimpleImputer(strategy=\"most_frequent\")),\n",
-        "                                (\"onehot\", OneHotEncoder(handle_unknown=\"ignore\"))]), CAT_COLS),\n",
-        "        ])\n",
-        "        Xtrp = preprocess.fit_transform(X_train[cols + CAT_COLS])\n",
-        "        Xtep = preprocess.transform(X_test[cols + CAT_COLS])\n",
-        "        return Xtrp, Xtep\n",
-        "\n",
-        "    Xtrp_sem, Xtep_sem = preparar(NUM_COLS)\n",
-        "    Xtrp_com, Xtep_com = preparar(num_com_interacao)\n",
-        "\n",
-        "    modelos = lambda: {\n",
-        "        \"Regressao Linear\": LinearRegression(),\n",
-        "        \"Arvore de Decisao\": DecisionTreeRegressor(random_state=RANDOM_STATE),\n",
-        "        \"Random Forest\": RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200),\n",
-        "        \"Gradient Boosting\": GradientBoostingRegressor(\n",
-        "            random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300, max_depth=3),\n",
-        "        \"XGBoost\": xgb.XGBRegressor(random_state=RANDOM_STATE, learning_rate=0.1,\n",
-        "                                      n_estimators=300, max_depth=3,\n",
-        "                                      objective=\"reg:squarederror\", verbosity=0),\n",
-        "    }\n",
-        "\n",
-        "    for nome, modelo in modelos().items():\n",
-        "        modelo.fit(Xtrp_sem, y_train)\n",
-        "        rmse_sem = np.sqrt(mean_squared_error(y_test, modelo.predict(Xtep_sem)))\n",
-        "        modelo2 = modelos()[nome]\n",
-        "        modelo2.fit(Xtrp_com, y_train)\n",
-        "        rmse_com = np.sqrt(mean_squared_error(y_test, modelo2.predict(Xtep_com)))\n",
-        "        ganho_pct = (rmse_com - rmse_sem) / rmse_sem * 100\n",
-        "        print(f\"{nome:20s} sem={rmse_sem:9,.0f}  com={rmse_com:9,.0f}  ganho={ganho_pct:+.1f}%\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULO 16 — DADOS NÃO ESTACIONÁRIOS (CRISE DE 2008)\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulo_16_nao_estacionario(df):\n",
-        "    pre_crise = df[\"Yr Sold\"] <= 2007\n",
-        "    pos_crise = df[\"Yr Sold\"] >= 2008\n",
-        "\n",
-        "    X = df[NUM_COLS + CAT_COLS + [\"Lot Config\"]].copy()\n",
-        "    y = df[\"SalePrice\"].copy()\n",
-        "    X_pre, y_pre = X[pre_crise].copy(), y[pre_crise].copy()\n",
-        "    X_pos, y_pos = X[pos_crise].copy(), y[pos_crise].copy()\n",
-        "\n",
-        "    X_train, X_test_dentro, y_train, y_test_dentro = train_test_split(\n",
-        "        X_pre, y_pre, test_size=0.2, random_state=RANDOM_STATE)\n",
-        "\n",
-        "    imputador = ImputadorPorGrupo(\"Lot Frontage\", [\"Neighborhood\", \"Lot Config\"])\n",
-        "    X_train_i = imputador.fit_transform(X_train.copy())[NUM_COLS + CAT_COLS]\n",
-        "    X_test_dentro_i = imputador.transform(X_test_dentro.copy())[NUM_COLS + CAT_COLS]\n",
-        "    X_pos_i = imputador.transform(X_pos.copy())[NUM_COLS + CAT_COLS]\n",
-        "\n",
-        "    preprocess = construir_preprocessador()\n",
-        "    Xtrp = preprocess.fit_transform(X_train_i)\n",
-        "    Xte_dentro_p = preprocess.transform(X_test_dentro_i)\n",
-        "    Xte_pos_p = preprocess.transform(X_pos_i)\n",
-        "\n",
-        "    modelos = {\n",
-        "        \"Regressao Linear\": LinearRegression(),\n",
-        "        \"Arvore de Decisao\": DecisionTreeRegressor(random_state=RANDOM_STATE),\n",
-        "        \"Random Forest\": RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200),\n",
-        "        \"Gradient Boosting\": GradientBoostingRegressor(\n",
-        "            random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300, max_depth=3),\n",
-        "        \"XGBoost\": xgb.XGBRegressor(random_state=RANDOM_STATE, learning_rate=0.1,\n",
-        "                                      n_estimators=300, max_depth=3,\n",
-        "                                      objective=\"reg:squarederror\", verbosity=0),\n",
-        "    }\n",
-        "    for nome, modelo in modelos.items():\n",
-        "        modelo.fit(Xtrp, y_train)\n",
-        "        rmse_dentro = np.sqrt(mean_squared_error(y_test_dentro, modelo.predict(Xte_dentro_p)))\n",
-        "        rmse_fora = np.sqrt(mean_squared_error(y_pos, modelo.predict(Xte_pos_p)))\n",
-        "        gap_real = (rmse_fora - rmse_dentro) / rmse_dentro * 100\n",
-        "        print(f\"{nome:20s} dentro={rmse_dentro:9,.0f}  fora={rmse_fora:9,.0f}  gap real={gap_real:+6.1f}%\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# CAPÍTULO 17 — HETEROCEDASTICIDADE: BREUSCH-PAGAN E WLS\n",
-        "# =============================================================================\n",
-        "\n",
-        "def capitulo_17_heterocedasticidade(df):\n",
-        "    X_full = df[NUM_COLS + CAT_COLS + [\"Lot Config\"]].copy()\n",
-        "    y = df[\"SalePrice\"].copy()\n",
-        "    X_train, X_test, y_train, y_test = train_test_split(\n",
-        "        X_full, y, test_size=0.2, random_state=RANDOM_STATE)\n",
-        "\n",
-        "    bairro_train = X_train[\"Neighborhood\"].copy()\n",
-        "\n",
-        "    imputador = ImputadorPorGrupo(\"Lot Frontage\", [\"Neighborhood\", \"Lot Config\"])\n",
-        "    X_train_i = imputador.fit_transform(X_train.copy())[NUM_COLS + CAT_COLS]\n",
-        "    X_test_i = imputador.transform(X_test.copy())[NUM_COLS + CAT_COLS]\n",
-        "\n",
-        "    preprocess = construir_preprocessador(drop_first=True)\n",
-        "    Xtrp = preprocess.fit_transform(X_train_i)\n",
-        "    Xtep = preprocess.transform(X_test_i)\n",
-        "    fn = preprocess.get_feature_names_out()\n",
-        "\n",
-        "    Xtr_sm = sm.add_constant(Xtrp)\n",
-        "    Xte_sm = sm.add_constant(Xtep, has_constant=\"add\")\n",
-        "\n",
-        "    ols = sm.OLS(y_train.values, Xtr_sm).fit()\n",
-        "    resid_ols = ols.resid\n",
-        "\n",
-        "    print(\"=== Breusch-Pagan geral (OLS) ===\")\n",
-        "    lm, lm_p, _, _ = het_breuschpagan(resid_ols, Xtr_sm)\n",
-        "    print(f\"LM: {lm:.2f}  p-valor: {lm_p:.2e}\")\n",
-        "\n",
-        "    idx_bairro = [i for i, f in enumerate(fn) if f.startswith(\"cat__Neighborhood\")]\n",
-        "    X_bairro_sm = sm.add_constant(Xtrp[:, idx_bairro])\n",
-        "    lm2, lm2_p, _, _ = het_breuschpagan(resid_ols, X_bairro_sm)\n",
-        "    print(f\"\\n=== Breusch-Pagan, só Bairro (OLS) ===\\nLM: {lm2:.2f}  p-valor: {lm2_p:.2e}\")\n",
-        "\n",
-        "    var_por_bairro = pd.Series(resid_ols ** 2).groupby(bairro_train.values).transform(\"mean\")\n",
-        "    pesos = 1 / var_por_bairro.values\n",
-        "    wls = sm.WLS(y_train.values, Xtr_sm, weights=pesos).fit()\n",
-        "    resid_wls = y_train.values - wls.predict(Xtr_sm)\n",
-        "\n",
-        "    lm3, lm3_p, _, _ = het_breuschpagan(resid_wls, X_bairro_sm)\n",
-        "    print(f\"\\n=== Breusch-Pagan, só Bairro (após WLS) ===\\nLM: {lm3:.2f}  p-valor: {lm3_p:.2e}\")\n",
-        "\n",
-        "    rmse_ols = np.sqrt(mean_squared_error(y_test, ols.predict(Xte_sm)))\n",
-        "    rmse_wls = np.sqrt(mean_squared_error(y_test, wls.predict(Xte_sm)))\n",
-        "    print(f\"\\nRMSE teste, OLS: {rmse_ols:,.0f}\")\n",
-        "    print(f\"RMSE teste, WLS: {rmse_wls:,.0f}\")\n",
-        "\n",
-        "\n",
-        "# =============================================================================\n",
-        "# EXECUÇÃO\n",
-        "# =============================================================================\n",
-        "\n",
-        "if __name__ == \"__main__\":\n",
-        "    df = carregar_e_preparar_dados()\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULO 3 — Treino/teste, quatro algoritmos\\n\" + \"=\" * 70)\n",
-        "    capitulo_3_comparacao_inicial(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULOS 4 E 5 — OLS, Ridge, Elastic Net\\n\" + \"=\" * 70)\n",
-        "    capitulos_4_5_regressao_linear(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULOS 6 E 7 — Árvore de Decisão\\n\" + \"=\" * 70)\n",
-        "    capitulos_6_7_arvore_decisao(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULOS 8 E 9 — Bagging x Random Forest\\n\" + \"=\" * 70)\n",
-        "    capitulos_8_9_random_forest(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULOS 10 E 11 — Gradient Boosting\\n\" + \"=\" * 70)\n",
-        "    capitulos_10_11_gradient_boosting(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULOS 12 E 13 — XGBoost (15 variáveis)\\n\" + \"=\" * 70)\n",
-        "    capitulos_12_13_xgboost(df, dataset_completo=False)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULOS 12 E 13 — XGBoost (dataset completo, 79 variáveis)\\n\" + \"=\" * 70)\n",
-        "    capitulos_12_13_xgboost(df, dataset_completo=True)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULO 14 — Outliers\\n\" + \"=\" * 70)\n",
-        "    capitulo_14_outliers(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULO 14 — Vazamento, erro segmentado\\n\" + \"=\" * 70)\n",
-        "    capitulo_14_vazamento_segmentado(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULO 15 — Interação não linear\\n\" + \"=\" * 70)\n",
-        "    capitulo_15_interacao(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULO 16 — Não estacionariedade (crise de 2008)\\n\" + \"=\" * 70)\n",
-        "    capitulo_16_nao_estacionario(df)\n",
-        "\n",
-        "    print(\"\\n\" + \"=\" * 70 + \"\\nCAPÍTULO 17 — Breusch-Pagan e WLS\\n\" + \"=\" * 70)\n",
-        "    capitulo_17_heterocedasticidade(df)"
-      ],
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "AaJyhSKfE0Hv",
-        "outputId": "a0402194-16bd-4114-fb68-84b574f867cb"
-      },
-      "execution_count": 4,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "\n",
-            "======================================================================\n",
-            "CAPÍTULO 3 — Treino/teste, quatro algoritmos\n",
-            "======================================================================\n",
-            "Regressao Linear     treino=   31,035  teste=   33,067  gap=   +6.5%\n",
-            "Arvore de Decisao    treino=      567  teste=   41,279  gap=+7174.5%\n",
-            "Random Forest        treino=   10,153  teste=   26,421  gap= +160.2%\n",
-            "Gradient Boosting    treino=   15,756  teste=   24,856  gap=  +57.8%\n",
-            "\n",
-            "======================================================================\n",
-            "CAPÍTULOS 4 E 5 — OLS, Ridge, Elastic Net\n",
-            "======================================================================\n",
-            "=== OLS: coeficientes e IC 95% (variáveis numéricas) ===\n",
-            "                  coef   ci_low  ci_high\n",
-            "Overall Qual   19437.9  17117.3  21758.6\n",
-            "Gr Liv Area    22505.4  20344.4  24666.4\n",
-            "Garage Cars     3642.8    516.0   6769.5\n",
-            "Garage Area     4161.8   1099.7   7223.9\n",
-            "Total Bsmt SF   7998.2   6070.6   9925.7\n",
-            "Year Built      2830.8   1197.5   4464.2\n",
-            "Full Bath       -891.3  -2830.9   1048.4\n",
-            "Lot Frontage     939.5   -674.1   2553.2\n",
-            "Yr Sold         -395.6  -1700.6    909.5\n",
-            "Misc Val       -3652.6  -4948.3  -2356.8\n",
-            "House Age      -2843.0  -4471.3  -1214.6\n",
-            "\n",
-            "=== VIF de cada variável numérica ===\n",
-            "Overall Qual           VIF =     2.48\n",
-            "Gr Liv Area            VIF =     2.50\n",
-            "Garage Cars            VIF =     5.48\n",
-            "Garage Area            VIF =     5.24\n",
-            "Total Bsmt SF          VIF =     1.67\n",
-            "Year Built             VIF =      inf\n",
-            "Full Bath              VIF =     2.06\n",
-            "Lot Frontage           VIF =     1.25\n",
-            "Yr Sold                VIF =      inf\n",
-            "Misc Val               VIF =     1.02\n",
-            "House Age              VIF =      inf\n",
-            "\n",
-            "=== RMSE, OLS x Ridge x Elastic Net ===\n"
-          ]
-        },
-        {
-          "output_type": "stream",
-          "name": "stderr",
-          "text": [
-            "/usr/local/lib/python3.12/dist-packages/statsmodels/stats/outliers_influence.py:197: RuntimeWarning: divide by zero encountered in scalar divide\n",
-            "  vif = 1. / (1. - r_squared_i)\n"
-          ]
-        },
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "OLS          treino=   31,035  teste=   33,067\n",
-            "Ridge        treino=   31,037  teste=   33,046\n",
-            "ElasticNet   treino=   31,039  teste=   33,034\n",
-            "\n",
-            "======================================================================\n",
-            "CAPÍTULOS 6 E 7 — Árvore de Decisão\n",
-            "======================================================================\n",
-            "Árvore sem limite: treino=567  teste=41,279\n",
-            "\n",
-            "Importância total, variáveis numéricas: 0.9696\n",
-            "Importância total, Bairro (28 dummies somadas): 0.0151\n",
-            "Colunas de Bairro usadas: 26 de 28\n",
-            "\n",
-            "======================================================================\n",
-            "CAPÍTULOS 8 E 9 — Bagging x Random Forest\n",
-            "======================================================================\n",
-            "Bagging puro (default do scikit-learn p/ regressão)     RMSE teste=   26,421  rho=0.862\n",
-            "Random Forest completo (Breiman, max_features='sqrt')   RMSE teste=   28,569  rho=0.818\n",
-            "Recomendação p/3 de Breiman (p=15 → 5)                  RMSE teste=   29,813  rho=0.805\n",
-            "\n",
-            "======================================================================\n",
-            "CAPÍTULOS 10 E 11 — Gradient Boosting\n",
-            "======================================================================\n",
-            "lr=0.1    n_est=100   (padrão do scikit-learn                ) treino=  20,041  teste=  25,080\n",
-            "lr=1.0    n_est=100   (sem encolhimento (nu=1)               ) treino=  12,026  teste=  33,032\n",
-            "lr=0.01   n_est=100   (encolhimento forte, poucas árvores    ) treino=  43,694  teste=  50,867\n",
-            "lr=0.01   n_est=1000  (encolhimento forte, muitas árvores    ) treino=  20,192  teste=  24,992\n",
-            "lr=0.1    n_est=300   (padrão, mais árvores (melhor encontrado)) treino=  15,756  teste=  24,856\n",
-            "lr=0.05   n_est=300   (encolhimento moderado, mais árvores   ) treino=  18,598  teste=  25,016\n",
-            "\n",
-            "======================================================================\n",
-            "CAPÍTULOS 12 E 13 — XGBoost (15 variáveis)\n",
-            "======================================================================\n",
-            "Gradient Boosting: RMSE teste = 24,856\n",
-            "XGBoost, sem regularização extra  : RMSE teste = 26,972\n",
-            "XGBoost, lambda=1                 : RMSE teste = 28,158\n",
-            "XGBoost, lambda=1, gamma=1        : RMSE teste = 28,158\n",
-            "\n",
-            "======================================================================\n",
-            "CAPÍTULOS 12 E 13 — XGBoost (dataset completo, 79 variáveis)\n",
-            "======================================================================\n",
-            "Gradient Boosting: RMSE teste = 21,582\n",
-            "XGBoost, sem regularização extra  : RMSE teste = 22,255\n",
-            "XGBoost, lambda=1                 : RMSE teste = 21,909\n",
-            "XGBoost, lambda=1, gamma=1        : RMSE teste = 21,909\n",
-            "\n",
-            "======================================================================\n",
-            "CAPÍTULO 14 — Outliers\n",
-            "======================================================================\n",
-            "--- Com outliers ---\n",
-            "  Regressao Linear     RMSE teste = 33,067\n",
-            "  Arvore de Decisao    RMSE teste = 41,279\n",
-            "  Random Forest        RMSE teste = 26,421\n",
-            "  Gradient Boosting    RMSE teste = 24,856\n",
-            "--- Sem outliers ---\n",
-            "  Regressao Linear     RMSE teste = 30,968\n",
-            "  Arvore de Decisao    RMSE teste = 36,690\n",
-            "  Random Forest        RMSE teste = 25,795\n",
-            "  Gradient Boosting    RMSE teste = 24,707\n",
-            "\n",
-            "======================================================================\n",
-            "CAPÍTULO 14 — Vazamento, erro segmentado\n",
-            "======================================================================\n",
-            "RMSE agregado: 32,708\n",
-            "RMSE, subgrupo 'outros' (não-Partial): 29,712\n",
-            "RMSE, subgrupo 'Partial': 52,965  <- quase o dobro, escondido pela média\n",
-            "\n",
-            "======================================================================\n",
-            "CAPÍTULO 15 — Interação não linear\n",
-            "======================================================================\n",
-            "Regressao Linear     sem=   33,067  com=   31,623  ganho=-4.4%\n",
-            "Arvore de Decisao    sem=   41,279  com=   35,222  ganho=-14.7%\n",
-            "Random Forest        sem=   26,421  com=   25,917  ganho=-1.9%\n",
-            "Gradient Boosting    sem=   24,856  com=   24,175  ganho=-2.7%\n",
-            "XGBoost              sem=   28,158  com=   27,373  ganho=-2.8%\n",
-            "\n",
-            "======================================================================\n",
-            "CAPÍTULO 16 — Não estacionariedade (crise de 2008)\n",
-            "======================================================================\n",
-            "Regressao Linear     dentro=   33,276  fora=   32,962  gap real=  -0.9%\n",
-            "Arvore de Decisao    dentro=   37,232  fora=   37,642  gap real=  +1.1%\n",
-            "Random Forest        dentro=   25,156  fora=   29,125  gap real= +15.8%\n",
-            "Gradient Boosting    dentro=   25,074  fora=   26,471  gap real=  +5.6%\n",
-            "XGBoost              dentro=   24,229  fora=   26,221  gap real=  +8.2%\n",
-            "\n",
-            "======================================================================\n",
-            "CAPÍTULO 17 — Breusch-Pagan e WLS\n",
-            "======================================================================\n",
-            "=== Breusch-Pagan geral (OLS) ===\n",
-            "LM: 774.34  p-valor: 3.95e-131\n",
-            "\n",
-            "=== Breusch-Pagan, só Bairro (OLS) ===\n",
-            "LM: 91.49  p-valor: 6.15e-09\n",
-            "\n",
-            "=== Breusch-Pagan, só Bairro (após WLS) ===\n",
-            "LM: 89.37  p-valor: 1.33e-08\n",
-            "\n",
-            "RMSE teste, OLS: 33,067\n",
-            "RMSE teste, WLS: 32,855\n"
-          ]
-        }
-      ]
+
+
+# =============================================================================
+# CAPÍTULO 1 — O QUE OS DADOS JÁ REVELAM
+# =============================================================================
+
+def capitulo_1_qualidade_geral(df):
+    """
+    Abre 'Overall Qual' (Qualidade geral) nível por nível: confirma que
+    a média de preço cresce de forma monotônica, mas o desvio-padrão
+    também cresce (heterocedasticidade por qualidade, não só por bairro).
+
+    Também testa se a granularidade de dez níveis é necessária,
+    colapsando em cinco (juntando pares adjacentes) e comparando o RMSE.
+    Resultado: colapsar PIORA o resultado, a granularidade fina carrega
+    informação real, não é ruído.
+    """
+    print("=== Preço médio e desvio-padrão, por nível de 'Overall Qual' ===")
+    resumo = df.groupby("Overall Qual")["SalePrice"].agg(["count", "mean", "std"])
+    print(resumo.round(0))
+
+    mapa_5 = {1: 1, 2: 1, 3: 2, 4: 2, 5: 3, 6: 3, 7: 4, 8: 4, 9: 5, 10: 5}
+    df = df.copy()
+    df["Overall Qual 5"] = df["Overall Qual"].map(mapa_5)
+
+    num_base = [c for c in NUM_COLS if c != "Overall Qual"]
+    y = df["SalePrice"]
+
+    def testar(col_qual):
+        num_cols = num_base + [col_qual]
+        X = df[num_cols + CAT_COLS].copy()
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=0.2, random_state=RANDOM_STATE)
+        prep = construir_preprocessador(num_cols=num_cols, cat_cols=CAT_COLS)
+        Xtrp = prep.fit_transform(X_train)
+        Xtep = prep.transform(X_test)
+        resultados = {}
+        for nome, modelo in [
+            ("Regressao Linear", LinearRegression()),
+            ("Gradient Boosting", GradientBoostingRegressor(
+                random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300, max_depth=3)),
+        ]:
+            modelo.fit(Xtrp, y_train)
+            resultados[nome] = np.sqrt(mean_squared_error(y_test, modelo.predict(Xtep)))
+        return resultados
+
+    print("\n=== Granularidade: 10 níveis vs. 5 níveis colapsados ===")
+    r10 = testar("Overall Qual")
+    r5 = testar("Overall Qual 5")
+    for nome in r10:
+        print(f"{nome:20s} 10 níveis={r10[nome]:9,.0f}   5 níveis={r5[nome]:9,.0f}   "
+              f"diferença={r5[nome]-r10[nome]:+,.0f}")
+
+
+# =============================================================================
+# CAPÍTULO 3 — TREINO/TESTE, E O TESTE "SCALE-LOCATION" (LOG VS. BRUTO)
+# =============================================================================
+
+def capitulo_3_comparacao_inicial(df):
+    """
+    Compara quatro algoritmos, erro de TREINO e de TESTE separadamente,
+    para expor a inversão de ranking.
+    """
+    X_train, X_test, y_train, y_test = preparar_treino_teste(df)
+    preprocess = construir_preprocessador()
+    modelos = {k: v for k, v in modelos_base().items() if k != "XGBoost"}
+
+    resultados = {}
+    for nome, modelo in modelos.items():
+        pipe = Pipeline([("prep", preprocess), ("model", modelo)])
+        pipe.fit(X_train, y_train)
+        rmse_train = np.sqrt(mean_squared_error(y_train, pipe.predict(X_train)))
+        rmse_test = np.sqrt(mean_squared_error(y_test, pipe.predict(X_test)))
+        gap = (rmse_test - rmse_train) / rmse_train * 100
+        resultados[nome] = (rmse_train, rmse_test, gap)
+        print(f"{nome:20s} treino={rmse_train:9,.0f}  teste={rmse_test:9,.0f}  gap={gap:+7.1f}%")
+
+    return resultados
+
+
+def capitulo_3_scale_location_log(df):
+    """
+    Teste "Scale-Location": correlação de Spearman entre resíduo
+    ABSOLUTO e valor previsto. Positiva e forte = heterocedasticidade
+    ("efeito megafone"). Testa preço bruto contra log do preço.
+
+    Resultado do livro: 0,267 no bruto, cai para -0,073 no log, quase
+    eliminando o padrão de erro crescente com o valor da casa
+    (ao menos para "Regressão Linear").
+    """
+    y = df["SalePrice"].copy()
+    y_log = np.log(y)
+    X = df[NUM_COLS + CAT_COLS + ["Lot Config"]].copy()
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=RANDOM_STATE)
+    _, _, y_train_log, _ = train_test_split(
+        X, y_log, test_size=0.2, random_state=RANDOM_STATE)
+
+    imputador = ImputadorPorGrupo("Lot Frontage", ["Neighborhood", "Lot Config"])
+    X_train = imputador.fit_transform(X_train)[NUM_COLS + CAT_COLS]
+
+    preprocess = construir_preprocessador()
+    Xtrp = preprocess.fit_transform(X_train)
+
+    modelo_bruto = LinearRegression().fit(Xtrp, y_train)
+    resid_bruto = y_train.values - modelo_bruto.predict(Xtrp)
+    rho_bruto, p_bruto = spearmanr(np.abs(resid_bruto), modelo_bruto.predict(Xtrp))
+
+    modelo_log = LinearRegression().fit(Xtrp, y_train_log)
+    resid_log = y_train_log.values - modelo_log.predict(Xtrp)
+    rho_log, p_log = spearmanr(np.abs(resid_log), modelo_log.predict(Xtrp))
+
+    print(f"Preço bruto: rho = {rho_bruto:.4f}  p-valor = {p_bruto:.2e}")
+    print(f"Log:         rho = {rho_log:.4f}  p-valor = {p_log:.2e}")
+    return rho_bruto, rho_log
+
+
+# =============================================================================
+# CAPÍTULOS 4 E 5 — OLS, RIDGE, ELASTIC NET, MULTICOLINEARIDADE
+# =============================================================================
+
+def capitulos_4_5_regressao_linear(df):
+    """
+    OLS, Ridge (RidgeCV) e Elastic Net (ElasticNetCV), regularização
+    escolhida por validação cruzada. Calcula IC 95% dos coeficientes de
+    OLS, e VIF de cada variável numérica (Capítulo 5): "Ano de
+    construção" e "Idade do imóvel na venda" têm VIF infinito entre si.
+    """
+    X_train, X_test, y_train, y_test = preparar_treino_teste(df)
+    preprocess = construir_preprocessador(drop_first=True)
+
+    X_train_proc = preprocess.fit_transform(X_train)
+    feature_names = preprocess.get_feature_names_out()
+
+    X_train_sm = sm.add_constant(X_train_proc)
+    ols_sm = sm.OLS(y_train.values, X_train_sm).fit()
+
+    idx_num = [i for i, f in enumerate(feature_names) if f.startswith("num__")]
+    nomes_num = [f.replace("num__", "") for f in feature_names if f.startswith("num__")]
+    coefs = ols_sm.params[1:][idx_num]
+    ci = ols_sm.conf_int()[1:][idx_num]
+    ols_ci = pd.DataFrame({"coef": coefs, "ci_low": ci[:, 0], "ci_high": ci[:, 1]}, index=nomes_num)
+    print("=== OLS: coeficientes e IC 95% (variáveis numéricas) ===")
+    print(ols_ci.round(1))
+
+    Xnum = X_train[NUM_COLS].copy()
+    for c in NUM_COLS:
+        Xnum[c] = Xnum[c].fillna(Xnum[c].median())
+    Xnum_std = sm.add_constant((Xnum - Xnum.mean()) / Xnum.std())
+    print("\n=== VIF de cada variável numérica ===")
+    for i, col in enumerate(Xnum_std.columns):
+        if col == "const":
+            continue
+        vif = variance_inflation_factor(Xnum_std.values, i)
+        print(f"{col:22s} VIF = {vif:8.2f}")
+
+    modelos = {
+        "OLS": LinearRegression(),
+        "Ridge": RidgeCV(alphas=np.logspace(-2, 4, 50)),
+        "ElasticNet": ElasticNetCV(l1_ratio=[.1, .3, .5, .7, .9, .95, .99, 1],
+                                     alphas=np.logspace(-4, 2, 80),
+                                     max_iter=200000, tol=1e-3, random_state=RANDOM_STATE),
     }
-  ]
-}
+    print("\n=== RMSE, OLS x Ridge x Elastic Net ===")
+    for nome, modelo in modelos.items():
+        pipe = Pipeline([("prep", preprocess), ("model", modelo)])
+        pipe.fit(X_train, y_train)
+        rmse_train = np.sqrt(mean_squared_error(y_train, pipe.predict(X_train)))
+        rmse_test = np.sqrt(mean_squared_error(y_test, pipe.predict(X_test)))
+        print(f"{nome:12s} treino={rmse_train:9,.0f}  teste={rmse_test:9,.0f}")
+
+    return ols_ci
+
+
+# =============================================================================
+# CAPÍTULOS 6 E 7 — ÁRVORE DE DECISÃO (REDUÇÃO DE VARIÂNCIA)
+# =============================================================================
+
+def capitulos_6_7_arvore_decisao(df):
+    """
+    Árvore sem limite de profundidade (sobreajuste, Capítulo 3/7), e
+    como 'Bairro' se fragmenta em 28 colunas one-hot, diluindo a
+    importância da variável (Capítulo 7).
+    """
+    X_train, X_test, y_train, y_test = preparar_treino_teste(df)
+    preprocess = construir_preprocessador()
+
+    Xtp = preprocess.fit_transform(X_train)
+    Xtep = preprocess.transform(X_test)
+    fn = preprocess.get_feature_names_out()
+
+    arvore = DecisionTreeRegressor(random_state=RANDOM_STATE)
+    arvore.fit(Xtp, y_train)
+
+    rmse_train = np.sqrt(mean_squared_error(y_train, arvore.predict(Xtp)))
+    rmse_test = np.sqrt(mean_squared_error(y_test, arvore.predict(Xtep)))
+    print(f"Árvore sem limite: treino={rmse_train:,.0f}  teste={rmse_test:,.0f}")
+
+    importancias = pd.Series(arvore.feature_importances_, index=fn)
+    bairro_cols = [f for f in fn if f.startswith("cat__Neighborhood")]
+    num_feats = [f for f in fn if f.startswith("num__")]
+    print(f"\nImportância total, variáveis numéricas: {importancias[num_feats].sum():.4f}")
+    print(f"Importância total, Bairro (28 dummies somadas): {importancias[bairro_cols].sum():.4f}")
+    print(f"Colunas de Bairro usadas: {(importancias[bairro_cols] > 0).sum()} de {len(bairro_cols)}")
+
+    return arvore
+
+
+# =============================================================================
+# CAPÍTULOS 8 E 9 — BAGGING VS RANDOM FOREST COMPLETO
+# =============================================================================
+
+def capitulos_8_9_random_forest(df):
+    """
+    max_features=1.0 ("Bagging", default do scikit-learn p/ regressão)
+    x max_features='sqrt' (Random Forest completo) x max_features=5
+    (recomendação p/3 de Breiman, p=15).
+
+    Resultado central: RESTRINGIR max_features PIORA o resultado neste
+    dataset, o oposto da recomendação de livro-texto.
+    """
+    X_train, X_test, y_train, y_test = preparar_treino_teste(df)
+    preprocess = construir_preprocessador()
+    Xtp = preprocess.fit_transform(X_train)
+    Xtep = preprocess.transform(X_test)
+
+    configs = [
+        (1.0, "Bagging puro (default do scikit-learn p/ regressão)"),
+        ("sqrt", "Random Forest completo (Breiman, max_features='sqrt')"),
+        (5, "Recomendação p/3 de Breiman (p=15 → 5)"),
+    ]
+
+    for max_feat, nome in configs:
+        rf = RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200,
+                                     max_features=max_feat)
+        rf.fit(Xtp, y_train)
+        rmse_test = np.sqrt(mean_squared_error(y_test, rf.predict(Xtep)))
+
+        preds_arvores = np.array([t.predict(Xtep) for t in rf.estimators_])
+        idx_amostra = np.random.RandomState(0).choice(len(y_test), size=200, replace=False)
+        corr = np.corrcoef(preds_arvores[:, idx_amostra])
+        rho = (corr.sum() - len(corr)) / (len(corr) ** 2 - len(corr))
+
+        print(f"{nome:55s} RMSE teste={rmse_test:9,.0f}  rho={rho:.3f}")
+
+
+# =============================================================================
+# CAPÍTULOS 10 E 11 — GRADIENT BOOSTING
+# =============================================================================
+
+def capitulos_10_11_gradient_boosting(df):
+    """
+    Interação entre taxa de aprendizado (learning_rate) e número de
+    árvores (n_estimators). lr=0.1/n_estimators=300 venceu Bagging e RF.
+    """
+    X_train, X_test, y_train, y_test = preparar_treino_teste(df)
+    preprocess = construir_preprocessador()
+    Xtp = preprocess.fit_transform(X_train)
+    Xtep = preprocess.transform(X_test)
+
+    configs = [
+        (0.1, 100, "padrão do scikit-learn"),
+        (1.0, 100, "sem encolhimento (nu=1)"),
+        (0.01, 100, "encolhimento forte, poucas árvores"),
+        (0.01, 1000, "encolhimento forte, muitas árvores"),
+        (0.1, 300, "padrão, mais árvores (melhor encontrado)"),
+        (0.05, 300, "encolhimento moderado, mais árvores"),
+    ]
+    for lr, n_est, nome in configs:
+        gb = GradientBoostingRegressor(random_state=RANDOM_STATE, learning_rate=lr,
+                                         n_estimators=n_est, max_depth=3)
+        gb.fit(Xtp, y_train)
+        rmse_train = np.sqrt(mean_squared_error(y_train, gb.predict(Xtp)))
+        rmse_test = np.sqrt(mean_squared_error(y_test, gb.predict(Xtep)))
+        print(f"lr={lr:<6} n_est={n_est:<5} ({nome:38s}) treino={rmse_train:8,.0f}  teste={rmse_test:8,.0f}")
+
+
+def capitulo_10_weak_learner(df):
+    """
+    Ilustra por que Gradient Boosting usa árvores propositalmente
+    'fracas' (profundidade 3). Uma árvore rasa, sozinha, é pior que
+    qualquer outro modelo individual do livro. Combinada, via correção
+    sequencial, produz o melhor resultado do livro.
+    """
+    X_train, X_test, y_train, y_test = preparar_treino_teste(df)
+    preprocess = construir_preprocessador()
+    Xtp = preprocess.fit_transform(X_train)
+    Xtep = preprocess.transform(X_test)
+
+    fraca = DecisionTreeRegressor(max_depth=3, random_state=RANDOM_STATE)
+    fraca.fit(Xtp, y_train)
+    rmse_fraca = np.sqrt(mean_squared_error(y_test, fraca.predict(Xtep)))
+
+    gb = GradientBoostingRegressor(random_state=RANDOM_STATE, learning_rate=0.1,
+                                     n_estimators=300, max_depth=3)
+    gb.fit(Xtp, y_train)
+    rmse_gb = np.sqrt(mean_squared_error(y_test, gb.predict(Xtep)))
+
+    print(f"Uma única árvore rasa (profundidade 3), sozinha: RMSE teste = {rmse_fraca:,.0f}")
+    print(f"300 árvores rasas, combinadas via Gradient Boosting: RMSE teste = {rmse_gb:,.0f}")
+
+
+# =============================================================================
+# CAPÍTULOS 12 E 13 — XGBOOST
+# =============================================================================
+
+def capitulos_12_13_xgboost(df, dataset_completo=False):
+    """
+    XGBoost contra o melhor Gradient Boosting (lr=0.1, n_est=300),
+    variando regularização (reg_lambda, gamma).
+
+    dataset_completo=True testa a hipótese de que XGBoost compensa mais
+    com muitas variáveis (79 colunas de origem, sem curadoria): XGBoost
+    supera Gradient Boosting nesse cenário, ao contrário das 15
+    variáveis curadas.
+    """
+    if not dataset_completo:
+        X_train, X_test, y_train, y_test = preparar_treino_teste(df)
+        preprocess = construir_preprocessador()
+        Xtp = preprocess.fit_transform(X_train)
+        Xtep = preprocess.transform(X_test)
+    else:
+        id_cols = ["Order", "PID"]
+        X = df.drop(columns=id_cols + ["SalePrice"])
+        y = df["SalePrice"]
+        num_cols_full = X.select_dtypes(include=[np.number]).columns.tolist()
+        cat_cols_full = X.select_dtypes(include=["object"]).columns.tolist()
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=0.2, random_state=RANDOM_STATE)
+        preprocess = ColumnTransformer([
+            ("num", SimpleImputer(strategy="median"), num_cols_full),
+            ("cat", Pipeline([("impute", SimpleImputer(strategy="most_frequent")),
+                                ("onehot", OneHotEncoder(handle_unknown="ignore"))]), cat_cols_full),
+        ])
+        Xtp = preprocess.fit_transform(X_train)
+        Xtep = preprocess.transform(X_test)
+
+    gb = GradientBoostingRegressor(random_state=RANDOM_STATE, learning_rate=0.1,
+                                     n_estimators=300, max_depth=3)
+    gb.fit(Xtp, y_train)
+    rmse_gb = np.sqrt(mean_squared_error(y_test, gb.predict(Xtep)))
+    print(f"Gradient Boosting: RMSE teste = {rmse_gb:,.0f}")
+
+    configs = [(0, 0, "sem regularização extra"), (1, 0, "lambda=1"), (1, 1, "lambda=1, gamma=1")]
+    for lam, gam, nome in configs:
+        modelo = xgb.XGBRegressor(learning_rate=0.1, n_estimators=300, max_depth=3,
+                                    reg_lambda=lam, gamma=gam, random_state=RANDOM_STATE,
+                                    objective="reg:squarederror", verbosity=0)
+        modelo.fit(Xtp, y_train)
+        rmse_xgb = np.sqrt(mean_squared_error(y_test, modelo.predict(Xtep)))
+        print(f"XGBoost, {nome:25s}: RMSE teste = {rmse_xgb:,.0f}")
+
+
+# =============================================================================
+# CAPÍTULO 14 — OUTLIERS E VAZAMENTO DE DADOS
+# =============================================================================
+
+def capitulo_14_outliers(df):
+    """
+    Remove os outliers reais de 'Gr Liv Area' (> 4.000 pés²) só do
+    TREINO, mantendo o TESTE inalterado, para isolar o efeito da
+    presença do outlier durante o ajuste.
+    """
+    outliers_idx = df[df["Gr Liv Area"] > 4000].index
+    X_train, X_test, y_train, y_test = preparar_treino_teste(df)
+
+    outliers_no_treino = X_train.index.intersection(outliers_idx)
+    X_train_sem = X_train.drop(index=outliers_no_treino)
+    y_train_sem = y_train.drop(index=outliers_no_treino)
+
+    def modelos_ch14():
+        return {
+            "Regressao Linear": LinearRegression(),
+            "Arvore de Decisao": DecisionTreeRegressor(random_state=RANDOM_STATE),
+            "Random Forest": RandomForestRegressor(random_state=RANDOM_STATE, n_estimators=200),
+            "Gradient Boosting": GradientBoostingRegressor(
+                random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300, max_depth=3),
+        }
+
+    for nome_config, Xtr, ytr in [("Com outliers", X_train, y_train),
+                                    ("Sem outliers", X_train_sem, y_train_sem)]:
+        print(f"--- {nome_config} ---")
+        preprocess_local = construir_preprocessador()
+        Xtrp = preprocess_local.fit_transform(Xtr)
+        Xtep = preprocess_local.transform(X_test)
+        for nome, modelo in modelos_ch14().items():
+            modelo.fit(Xtrp, ytr)
+            rmse = np.sqrt(mean_squared_error(y_test, modelo.predict(Xtep)))
+            print(f"  {nome:20s} RMSE teste = {rmse:,.0f}")
+
+
+def capitulo_14_vazamento_segmentado(df):
+    """
+    Vazamento não se detecta pelo RMSE agregado, se detecta perguntando
+    se a variável estaria disponível no momento real da previsão.
+    'Sale Condition' só é conhecida no momento da venda, ou depois.
+
+    RMSE agregado quase não muda ao remover a variável, mas o erro
+    SEGMENTADO para "Partial" é quase o dobro do restante, escondido
+    pela média agregada.
+    """
+    X_full = df[NUM_COLS + [c for c in CAT_COLS if c != "Sale Condition"] +
+                 ["Lot Config", "Sale Condition"]].copy()
+    y = df["SalePrice"].copy()
+    X_train, X_test, y_train, y_test = train_test_split(
+        X_full, y, test_size=0.2, random_state=RANDOM_STATE)
+    sale_cond_test = X_test["Sale Condition"]
+
+    cat_sem = [c for c in CAT_COLS if c != "Sale Condition"]
+    imputador = ImputadorPorGrupo("Lot Frontage", ["Neighborhood", "Lot Config"])
+    Xtr = imputador.fit_transform(X_train.copy())[NUM_COLS + cat_sem]
+    Xte = imputador.transform(X_test.copy())[NUM_COLS + cat_sem]
+
+    preprocess = construir_preprocessador(num_cols=NUM_COLS, cat_cols=cat_sem)
+    Xtrp = preprocess.fit_transform(Xtr)
+    Xtep = preprocess.transform(Xte)
+
+    modelo = LinearRegression()
+    modelo.fit(Xtrp, y_train)
+    pred = modelo.predict(Xtep)
+    erro_sq = (y_test.values - pred) ** 2
+
+    mask_partial = sale_cond_test.values == "Partial"
+    rmse_outros = np.sqrt(erro_sq[~mask_partial].mean())
+    rmse_partial = np.sqrt(erro_sq[mask_partial].mean())
+    rmse_agregado = np.sqrt(erro_sq.mean())
+
+    print(f"RMSE agregado: {rmse_agregado:,.0f}")
+    print(f"RMSE, subgrupo 'outros' (não-Partial): {rmse_outros:,.0f}")
+    print(f"RMSE, subgrupo 'Partial': {rmse_partial:,.0f}  <- quase o dobro, escondido pela média")
+
+
+# =============================================================================
+# CAPÍTULO 15 — FEATURE ENGINEERING: INTERAÇÃO NÃO LINEAR
+# =============================================================================
+
+def capitulo_15_interacao(df):
+    """
+    Combinação LINEAR ('House Age', já nas quinze variáveis) x
+    interação NÃO LINEAR ('Overall Qual' x 'Gr Liv Area', um produto).
+    OLS já representa qualquer combinação linear sozinho (por isso
+    'House Age' não ajuda OLS em nada), mas NÃO representa um produto
+    sem que ele venha pronto como coluna própria.
+    """
+    df = df.copy()
+    df["Qual x Area"] = df["Overall Qual"] * df["Gr Liv Area"]
+    num_com_interacao = NUM_COLS + ["Qual x Area"]
+
+    X = df[num_com_interacao + CAT_COLS + ["Lot Config"]].copy()
+    y = df["SalePrice"].copy()
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=RANDOM_STATE)
+    imputador = ImputadorPorGrupo("Lot Frontage", ["Neighborhood", "Lot Config"])
+    X_train = imputador.fit_transform(X_train)
+    X_test = imputador.transform(X_test)
+
+    def preparar(cols):
+        preprocess = construir_preprocessador(num_cols=cols, cat_cols=CAT_COLS)
+        Xtrp = preprocess.fit_transform(X_train[cols + CAT_COLS])
+        Xtep = preprocess.transform(X_test[cols + CAT_COLS])
+        return Xtrp, Xtep
+
+    Xtrp_sem, Xtep_sem = preparar(NUM_COLS)
+    Xtrp_com, Xtep_com = preparar(num_com_interacao)
+
+    for nome in modelos_base():
+        m1 = modelos_base()[nome]
+        m1.fit(Xtrp_sem, y_train)
+        rmse_sem = np.sqrt(mean_squared_error(y_test, m1.predict(Xtep_sem)))
+        m2 = modelos_base()[nome]
+        m2.fit(Xtrp_com, y_train)
+        rmse_com = np.sqrt(mean_squared_error(y_test, m2.predict(Xtep_com)))
+        ganho_pct = (rmse_com - rmse_sem) / rmse_sem * 100
+        print(f"{nome:20s} sem={rmse_sem:9,.0f}  com={rmse_com:9,.0f}  ganho={ganho_pct:+.1f}%")
+
+
+# =============================================================================
+# CAPÍTULO 16 — DADOS NÃO ESTACIONÁRIOS (CRISE DE 2008)
+# =============================================================================
+
+def capitulo_16_nao_estacionario(df):
+    """
+    Isola o efeito real de mudança de regime: um teste DENTRO do
+    período de treino (pré-crise, não visto), outro FORA (pós-crise).
+    A diferença entre os dois, não entre treino e teste, mede não
+    estacionariedade de verdade.
+    """
+    pre_crise = df["Yr Sold"] <= 2007
+    pos_crise = df["Yr Sold"] >= 2008
+
+    X = df[NUM_COLS + CAT_COLS + ["Lot Config"]].copy()
+    y = df["SalePrice"].copy()
+    X_pre, y_pre = X[pre_crise].copy(), y[pre_crise].copy()
+    X_pos, y_pos = X[pos_crise].copy(), y[pos_crise].copy()
+
+    X_train, X_test_dentro, y_train, y_test_dentro = train_test_split(
+        X_pre, y_pre, test_size=0.2, random_state=RANDOM_STATE)
+
+    imputador = ImputadorPorGrupo("Lot Frontage", ["Neighborhood", "Lot Config"])
+    X_train_i = imputador.fit_transform(X_train.copy())[NUM_COLS + CAT_COLS]
+    X_test_dentro_i = imputador.transform(X_test_dentro.copy())[NUM_COLS + CAT_COLS]
+    X_pos_i = imputador.transform(X_pos.copy())[NUM_COLS + CAT_COLS]
+
+    preprocess = construir_preprocessador()
+    Xtrp = preprocess.fit_transform(X_train_i)
+    Xte_dentro_p = preprocess.transform(X_test_dentro_i)
+    Xte_pos_p = preprocess.transform(X_pos_i)
+
+    for nome, modelo in modelos_base().items():
+        modelo.fit(Xtrp, y_train)
+        rmse_dentro = np.sqrt(mean_squared_error(y_test_dentro, modelo.predict(Xte_dentro_p)))
+        rmse_fora = np.sqrt(mean_squared_error(y_pos, modelo.predict(Xte_pos_p)))
+        gap_real = (rmse_fora - rmse_dentro) / rmse_dentro * 100
+        print(f"{nome:20s} dentro={rmse_dentro:9,.0f}  fora={rmse_fora:9,.0f}  gap real={gap_real:+6.1f}%")
+
+
+# =============================================================================
+# CAPÍTULO 17 — HETEROCEDASTICIDADE: BREUSCH-PAGAN E WLS
+# =============================================================================
+
+def capitulo_17_heterocedasticidade(df):
+    """
+    Breusch-Pagan (geral, e isolando 'Bairro'), e correção por Mínimos
+    Quadrados Ponderados (WLS), peso = inverso da variância do resíduo
+    por bairro.
+
+    WLS corrige a validade estatística dos coeficientes, mas não
+    elimina a heterocedasticidade detectada pelo teste, nem melhora o
+    RMSE de forma relevante — dois problemas diferentes, duas soluções.
+    """
+    X_full = df[NUM_COLS + CAT_COLS + ["Lot Config"]].copy()
+    y = df["SalePrice"].copy()
+    X_train, X_test, y_train, y_test = train_test_split(
+        X_full, y, test_size=0.2, random_state=RANDOM_STATE)
+
+    bairro_train = X_train["Neighborhood"].copy()
+
+    imputador = ImputadorPorGrupo("Lot Frontage", ["Neighborhood", "Lot Config"])
+    X_train_i = imputador.fit_transform(X_train.copy())[NUM_COLS + CAT_COLS]
+    X_test_i = imputador.transform(X_test.copy())[NUM_COLS + CAT_COLS]
+
+    preprocess = construir_preprocessador(drop_first=True)
+    Xtrp = preprocess.fit_transform(X_train_i)
+    Xtep = preprocess.transform(X_test_i)
+    fn = preprocess.get_feature_names_out()
+
+    Xtr_sm = sm.add_constant(Xtrp)
+    Xte_sm = sm.add_constant(Xtep, has_constant="add")
+
+    ols = sm.OLS(y_train.values, Xtr_sm).fit()
+    resid_ols = ols.resid
+
+    print("=== Breusch-Pagan geral (OLS) ===")
+    lm, lm_p, _, _ = het_breuschpagan(resid_ols, Xtr_sm)
+    print(f"LM: {lm:.2f}  p-valor: {lm_p:.2e}")
+
+    idx_bairro = [i for i, f in enumerate(fn) if f.startswith("cat__Neighborhood")]
+    X_bairro_sm = sm.add_constant(Xtrp[:, idx_bairro])
+    lm2, lm2_p, _, _ = het_breuschpagan(resid_ols, X_bairro_sm)
+    print(f"\n=== Breusch-Pagan, só Bairro (OLS) ===\nLM: {lm2:.2f}  p-valor: {lm2_p:.2e}")
+
+    var_por_bairro = pd.Series(resid_ols ** 2).groupby(bairro_train.values).transform("mean")
+    pesos = 1 / var_por_bairro.values
+    wls = sm.WLS(y_train.values, Xtr_sm, weights=pesos).fit()
+    resid_wls = y_train.values - wls.predict(Xtr_sm)
+
+    lm3, lm3_p, _, _ = het_breuschpagan(resid_wls, X_bairro_sm)
+    print(f"\n=== Breusch-Pagan, só Bairro (após WLS) ===\nLM: {lm3:.2f}  p-valor: {lm3_p:.2e}")
+
+    rmse_ols = np.sqrt(mean_squared_error(y_test, ols.predict(Xte_sm)))
+    rmse_wls = np.sqrt(mean_squared_error(y_test, wls.predict(Xte_sm)))
+    print(f"\nRMSE teste, OLS: {rmse_ols:,.0f}")
+    print(f"RMSE teste, WLS: {rmse_wls:,.0f}")
+
+
+# =============================================================================
+# CAPÍTULO 1 — MOMENTOS: ASSIMETRIA E CURTOSE, CALCULADOS PASSO A PASSO
+# =============================================================================
+
+def capitulo_1_momentos(df):
+    """
+    Assimetria (terceiro momento) e curtose em excesso (quarto momento),
+    calculadas manualmente, e conferidas contra pandas/scipy.
+    """
+    preco = df["SalePrice"]
+    n = len(preco)
+    media = preco.mean()
+    desvio_pop = preco.std(ddof=0)
+
+    m3 = ((preco - media) ** 3).mean()
+    g1 = m3 / desvio_pop ** 3
+    G1 = (n ** 2 / ((n - 1) * (n - 2))) * g1
+
+    m4 = ((preco - media) ** 4).mean()
+    curtose_bruta = m4 / desvio_pop ** 4
+    curtose_excesso = curtose_bruta - 3
+
+    print(f"n = {n}   média = {media:,.2f}   desvio-padrão (pop.) = {desvio_pop:,.2f}")
+    print(f"Assimetria (g1, sem correção de viés): {g1:.4f}")
+    print(f"Assimetria (G1, com correção, igual ao pandas .skew()): {G1:.4f}")
+    print(f"pandas .skew(): {preco.skew():.4f}")
+    print(f"Curtose em excesso (manual): {curtose_excesso:.4f}")
+    print(f"pandas .kurt(): {preco.kurt():.4f}")
+
+
+# =============================================================================
+# CAPÍTULO 3 — VARIÁVEIS ORDINAIS: DISTÂNCIA DESIGUAL ENTRE CATEGORIAS
+# =============================================================================
+
+def capitulo_3_variaveis_ordinais(df):
+    """
+    Testa, em cinco variáveis ordinais do Ames, se a distância entre
+    categorias adjacentes é uniforme. Nunca é. Justifica 'one-hot' para
+    modelo linear, mesmo em variável com ordem clara.
+    """
+    ordem = ["Po", "Fa", "TA", "Gd", "Ex"]
+    for var in ["Bsmt Qual", "Kitchen Qual", "Exter Qual", "Heating QC", "Fireplace Qu"]:
+        print(f"=== {var} ===")
+        resumo = df.groupby(var)["SalePrice"].mean().reindex(ordem).dropna()
+        saltos = resumo.diff()
+        for cat in resumo.index:
+            salto_txt = f"  (salto: {saltos[cat]:+,.0f})" if not pd.isna(saltos[cat]) else ""
+            print(f"  {cat}: {resumo[cat]:,.0f}{salto_txt}")
+        print()
+
+
+# =============================================================================
+# CAPÍTULOS 5 E 6 — NÚMERO DE CONDIÇÃO E VIF
+# =============================================================================
+
+def capitulo_5_numero_condicao(df):
+    """
+    cond(X^T X) = lambda_max / lambda_min, sobre as variáveis já
+    padronizadas. Mostra o salto ao incluir 'House Age', quase
+    colinear com 'Year Built' e 'Yr Sold'.
+    """
+    y = df["SalePrice"]
+
+    def cond_xtx(num_cols_local):
+        X = df[num_cols_local + CAT_COLS].copy()
+        prep = construir_preprocessador(num_cols=num_cols_local, cat_cols=CAT_COLS, drop_first=True)
+        Xp = prep.fit_transform(X)
+        if hasattr(Xp, "toarray"):
+            Xp = Xp.toarray()
+        Xp = np.column_stack([np.ones(Xp.shape[0]), Xp])
+        return np.linalg.cond(Xp.T @ Xp)
+
+    num_sem_idade = [c for c in NUM_COLS if c != "House Age"]
+    print(f"cond(X^T X), sem 'House Age': {cond_xtx(num_sem_idade):,.1f}")
+    print(f"cond(X^T X), com 'House Age': {cond_xtx(NUM_COLS):,.1e}")
+
+
+def capitulo_6_vif(df):
+    """
+    VIF = 1/(1-R^2_j), variável por variável, apontando exatamente qual
+    coluna carrega a multicolinearidade, diferente do número de
+    condição, que só aponta 'existe problema em algum lugar'.
+    """
+    X = df[NUM_COLS].copy()
+    for c in NUM_COLS:
+        X[c] = X[c].fillna(X[c].median())
+    X_std = (X - X.mean()) / X.std()
+    X_std = sm.add_constant(X_std)
+
+    print("=== VIF, por variável numérica ===")
+    for i, col in enumerate(X_std.columns):
+        if col == "const":
+            continue
+        vif = variance_inflation_factor(X_std.values, i)
+        print(f"{col:22s} VIF = {vif:>10.1f}" if np.isfinite(vif) else f"{col:22s} VIF = inf")
+
+
+# =============================================================================
+# CAPÍTULO 8 — TARGET ENCODING PARA 'BAIRRO'
+# =============================================================================
+
+class TargetEncoderBairro(BaseEstimator, TransformerMixin):
+    """Codifica 'Neighborhood' pela média de SalePrice do TREINO, sem vazamento."""
+    def fit(self, X, y):
+        df = X.copy()
+        df["_y"] = y.values
+        self.media_geral_ = y.mean()
+        self.medias_bairro_ = df.groupby("Neighborhood")["_y"].mean()
+        return self
+
+    def transform(self, X):
+        df = X.copy()
+        df["Bairro_preco_medio"] = df["Neighborhood"].map(self.medias_bairro_).fillna(self.media_geral_)
+        return df
+
+
+def capitulo_8_target_encoding(df):
+    """
+    Compara a importância de 'Bairro' via one-hot (fragmentada em 28
+    colunas) contra Target Encoding (1 coluna, preço médio do bairro,
+    ajustado só no treino).
+    """
+    X_train, X_test, y_train, y_test = preparar_treino_teste(df)
+
+    te = TargetEncoderBairro()
+    te.fit(X_train, y_train)
+    X_train_te = te.transform(X_train)
+    X_test_te = te.transform(X_test)
+
+    num_novo = NUM_COLS + ["Bairro_preco_medio"]
+    cat_novo = [c for c in CAT_COLS if c != "Neighborhood"]
+
+    prep = construir_preprocessador(num_cols=num_novo, cat_cols=cat_novo)
+    Xtrp = prep.fit_transform(X_train_te)
+    Xtep = prep.transform(X_test_te)
+
+    arvore = DecisionTreeRegressor(random_state=RANDOM_STATE)
+    arvore.fit(Xtrp, y_train)
+    rmse_teste = np.sqrt(mean_squared_error(y_test, arvore.predict(Xtep)))
+
+    fn = prep.get_feature_names_out()
+    importancias = pd.Series(arvore.feature_importances_, index=fn)
+    imp_bairro = importancias[importancias.index.str.contains("Bairro_preco_medio")].sum()
+
+    print(f"RMSE teste, com Target Encoding: {rmse_teste:,.0f}")
+    print(f"Importância de 'Bairro' (Target Encoding, 1 coluna): {imp_bairro*100:.1f}%")
+    print("(contra 1,5%, com one-hot, 28 colunas)")
+
+
+# =============================================================================
+# CAPÍTULO 8 — PODA POR COMPLEXIDADE DE CUSTO (ccp_alpha)
+# =============================================================================
+
+def capitulo_8_poda_ccp_alpha(df, alphas=None):
+    """
+    Testa Cost-Complexity Pruning sobre a árvore isolada. Mesmo com o
+    melhor alpha, o resultado fica bem acima de Bagging/Boosting,
+    prova de que poda ataca overfitting de forma mais fraca que
+    combinar árvores.
+    """
+    X_train, X_test, y_train, y_test = preparar_treino_teste(df)
+    prep = construir_preprocessador()
+    Xtrp = prep.fit_transform(X_train)
+    Xtep = prep.transform(X_test)
+
+    if alphas is None:
+        alphas = np.logspace(1, 7, 50)
+
+    melhor_rmse, melhor_alpha = np.inf, None
+    for a in alphas:
+        arv = DecisionTreeRegressor(random_state=RANDOM_STATE, ccp_alpha=a)
+        arv.fit(Xtrp, y_train)
+        rmse_teste = np.sqrt(mean_squared_error(y_test, arv.predict(Xtep)))
+        if rmse_teste < melhor_rmse:
+            melhor_rmse, melhor_alpha = rmse_teste, a
+
+    print(f"Melhor alpha: {melhor_alpha:,.0f}   RMSE teste: {melhor_rmse:,.0f}")
+    print("(compare com 41.279 sem poda, 26.421 Bagging, 24.856 Gradient Boosting)")
+
+
+# =============================================================================
+# CAPÍTULOS 13 E 14 — XGBOOST, RMSE DE TREINO (GAP DE OVERFITTING)
+# =============================================================================
+
+def capitulos_13_14_xgboost_gap(df):
+    """RMSE treino x teste para XGBoost, preenchendo o gap que faltava
+    na tabela comparativa original do Capítulo 4."""
+    X_train, X_test, y_train, y_test = preparar_treino_teste(df)
+    prep = construir_preprocessador()
+    Xtrp = prep.fit_transform(X_train)
+    Xtep = prep.transform(X_test)
+
+    modelo = xgb.XGBRegressor(random_state=RANDOM_STATE, learning_rate=0.1, n_estimators=300,
+                                max_depth=3, objective="reg:squarederror", verbosity=0)
+    modelo.fit(Xtrp, y_train)
+    rmse_treino = np.sqrt(mean_squared_error(y_train, modelo.predict(Xtrp)))
+    rmse_teste = np.sqrt(mean_squared_error(y_test, modelo.predict(Xtep)))
+    gap = (rmse_teste - rmse_treino) / rmse_treino * 100
+    print(f"XGBoost   treino={rmse_treino:,.0f}  teste={rmse_teste:,.0f}  gap={gap:+.1f}%")
+
+
+# =============================================================================
+# EXECUÇÃO — rótulos alinhados à numeração final do livro (1 a 19)
+# =============================================================================
+
+if __name__ == "__main__":
+    df = carregar_e_preparar_dados()
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 1 — Qualidade geral, nível por nível e granularidade\n" + "=" * 70)
+    capitulo_1_qualidade_geral(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 1 — Momentos: assimetria e curtose\n" + "=" * 70)
+    capitulo_1_momentos(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 3 — Variáveis ordinais, distância desigual\n" + "=" * 70)
+    capitulo_3_variaveis_ordinais(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 4 — Treino/teste, quatro algoritmos\n" + "=" * 70)
+    capitulo_3_comparacao_inicial(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 4 — Scale-Location, preço bruto vs. log\n" + "=" * 70)
+    capitulo_3_scale_location_log(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULOS 5 E 6 — OLS, Ridge, Elastic Net\n" + "=" * 70)
+    capitulos_4_5_regressao_linear(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 5 — Número de condição\n" + "=" * 70)
+    capitulo_5_numero_condicao(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 6 — VIF, por variável\n" + "=" * 70)
+    capitulo_6_vif(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULOS 7 E 8 — Árvore de Decisão\n" + "=" * 70)
+    capitulos_6_7_arvore_decisao(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 8 — Target Encoding para 'Bairro'\n" + "=" * 70)
+    capitulo_8_target_encoding(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 8 — Poda por complexidade de custo\n" + "=" * 70)
+    capitulo_8_poda_ccp_alpha(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULOS 9 E 10 — Bagging x Random Forest\n" + "=" * 70)
+    capitulos_8_9_random_forest(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULOS 11 E 12 — Gradient Boosting\n" + "=" * 70)
+    capitulos_10_11_gradient_boosting(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 11 — Weak learner: uma árvore rasa x 300 combinadas\n" + "=" * 70)
+    capitulo_10_weak_learner(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULOS 13 E 14 — XGBoost (15 variáveis)\n" + "=" * 70)
+    capitulos_12_13_xgboost(df, dataset_completo=False)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULOS 13 E 14 — XGBoost (dataset completo, 79 variáveis)\n" + "=" * 70)
+    capitulos_12_13_xgboost(df, dataset_completo=True)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULOS 13 E 14 — XGBoost, gap treino/teste\n" + "=" * 70)
+    capitulos_13_14_xgboost_gap(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 15 — Outliers\n" + "=" * 70)
+    capitulo_14_outliers(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 15 — Vazamento, erro segmentado\n" + "=" * 70)
+    capitulo_14_vazamento_segmentado(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 16 — Interação não linear\n" + "=" * 70)
+    capitulo_15_interacao(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 17 — Não estacionariedade (crise de 2008)\n" + "=" * 70)
+    capitulo_16_nao_estacionario(df)
+
+    print("\n" + "=" * 70 + "\nCAPÍTULO 18 — Breusch-Pagan e WLS\n" + "=" * 70)
+    capitulo_17_heterocedasticidade(df)
